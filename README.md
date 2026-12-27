@@ -14,7 +14,7 @@ Transactional **Outbox**, **Inbox**, and **HTTP Idempotency** building blocks fo
 | `store/postgres` | PostgreSQL `database/sql` store (`FOR UPDATE SKIP LOCKED`, schema/prefix options, `Migrate`) |
 | `store/mysql` | MySQL 8+ `database/sql` store (`FOR UPDATE SKIP LOCKED`, `INSERT IGNORE`, prefix option, `Migrate`) |
 | `migrations` | Embedded PostgreSQL and MySQL DDL (`//go:embed`) |
-| `laravel` | Planned thin adapter sub-module for `go.laravel.com` |
+| `laravel` | Thin `go.laravel.com v0.7.0` adapter sub-module (`laravel.Package`, `Idempotency` middleware, `outbox:relay` & `outbox:prune` CLI) |
 
 ## Quick Start
 
@@ -57,9 +57,9 @@ handler := core.HTTPMiddleware(core.IdempotencyConfig{
 
 ## Roadmap
 
-- **v0.1.0 (Current Scaffold)**: Core Outbox, Relayer (leases, exponential backoff, DLQ), Inbox deduplication, HTTP Idempotency middleware, `store/postgres` & `store/mysql` (`database/sql`), embedded migrations, CI.
-- **v0.2.0**: Integration tests via `testcontainers-go`, `laravel/` sub-module adapter (`laravel.Package` + `outbox:relay` CLI).
-- **v0.3.0**: Broker sub-module drivers (`drivers/nats`, `drivers/kafka`, `drivers/rabbitmq`), OpenTelemetry trace propagation, Prometheus metrics.
+- **v0.1.0 (Current Scaffold)**: Core Outbox, Relayer (leases, exponential backoff, DLQ), Inbox deduplication, HTTP Idempotency middleware, `store/postgres` & `store/mysql` (`database/sql`), embedded migrations, `laravel/` sub-module adapter (`go.laravel.com v0.7.0`), CI.
+- **v0.2.0**: Integration tests via `testcontainers-go` and first broker sub-module driver (`drivers/nats`).
+- **v0.3.0**: Additional broker drivers (`drivers/kafka`, `drivers/rabbitmq`), OpenTelemetry trace propagation, Prometheus metrics.
 
 ## License
 

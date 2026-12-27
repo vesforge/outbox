@@ -1,14 +1,89 @@
-# `github.com/vesforge/outbox/laravel` (Planned Sub-Module)
+# `github.com/vesforge/outbox/laravel`
 
-This directory will be published as an independent Go sub-module (`laravel/go.mod`, tagged `laravel/v0.x.y`) so the root `github.com/vesforge/outbox` module stays dependency-free for plain Go services.
+Thin [Laravel Go](https://go.laravel.com) (`v0.7.0+`) adapter sub-module for `github.com/vesforge/outbox`. Lives in its own `go.mod` so plain Go services never pull `go.laravel.com` dependencies, and pre-1.0 framework updates only require releasing a new `laravel/v*` tag.
 
-## Planned Responsibilities
+> **Compatibility:** Tested against `go.laravel.com v0.7.0` (Go `1.27`).
 
-1. **Package Registration**: Implement `laravel.Package` with `Register(app *laravel.Registrar)` to register embedded SQL migrations, config defaults, and CLI commands (`outbox:relay`, `outbox:prune`).
-2. **Transaction Context Bridge**: Extract active transactions from `go.laravel.com/db` (`db.Transaction`) via `context.Context` so `outbox.Publish(txCtx, ...)` commits atomically with business writes.
-3. **Middleware Adapter**: Wrap `core.HTTPMiddleware` into a Laravel Go middleware matching `*web.Request` / `web.Next` / `*web.Response`.
-4. **Laravel Queue Publisher**: Optional `Publisher` forwarding outbox records to Laravel Go queues.
+## Installation
 
-## Compatibility Target
+```bash
+go get github.com/vesforge/outbox/laravel
+```
 
-Kept isolated here so breaking changes in `go.laravel.com` `v0.x` only require releasing a new `laravel/v*` tag.
+## Registration (`bootstrap/app.go`)
+
+```go
+package bootstrap
+
+import (
+	laravel "go.laravel.com"
+	outbox "github.com/vesforge/outbox/laravel"
+)
+
+var Outbox = outbox.New(outbox.Config{
+	Publisher:   myPublisher,
+	Schema:      "",           // Optional PostgreSQL schema
+	TablePrefix: "",           // Optional table prefix
+	BatchSize:   50,
+})
+
+func Options() laravel.Options {
+	return laravel.Options{
+		Packages: []laravel.Package{
+			Outbox,
+		},
+	}
+}
+```
+
+## Usage
+
+### 1. Run Migrations & Relayer CLI
+
+`Register` automatically adds the embedded schema migration (`2026_12_27_000001_create_vesforge_outbox_tables`) and two CLI commands:
+
+```bash
+go run . migrate
+go run . outbox:relay
+go run . outbox:prune
+```
+
+### 2. Transactional Outbox Publish
+
+```go
+err := db.Transaction(r, func(ctx context.Context) error {
+	if err := createShipment(ctx, input); err != nil {
+		return err
+	}
+	_, err := bootstrap.Outbox.Publish(ctx, core.Message{
+		Topic:        "shipment.created",
+		AggregateKey: input.ID,
+		Payload:      payload,
+	})
+	return err
+})
+```
+
+### 3. Transactional Inbox Deduplication
+
+```go
+executed, err := bootstrap.Outbox.ProcessInbox(ctx, "billing-service", msg.ID, msg.Topic, func(txCtx context.Context) error {
+	return createInvoice(txCtx, msg.Payload)
+})
+```
+
+### 4. HTTP Idempotency Middleware
+
+```go
+route.Middleware(bootstrap.Outbox.Middleware()).
+	Post("/api/v1/shipments", shipments.Store)
+```
+
+Or use the zero-value struct directly against your default database connection:
+
+```go
+route.Middleware(outbox.Idempotency{
+	RequireKey: true,
+	TTL:        24 * time.Hour,
+}).Post("/api/v1/shipments", shipments.Store)
+```
