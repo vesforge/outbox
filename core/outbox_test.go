@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -844,4 +845,148 @@ func TestHTTPIdempotencyHardening(t *testing.T) {
 		t.Fatal("oversized response must not be cached")
 	}
 	_ = onErrCalls.Load()
+}
+
+func TestWithTxAndTxFromContext(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	if tx, ok := TxFromContext(ctx); ok || tx != nil {
+		t.Fatalf("expected no tx in empty context, got (%v, %v)", tx, ok)
+	}
+	var nilCtx context.Context
+	if tx, ok := TxFromContext(nilCtx); ok || tx != nil {
+		t.Fatalf("expected no tx in nil context, got (%v, %v)", tx, ok)
+	}
+	if tx, ok := TxFromContext(WithTx(ctx, nil)); ok || tx != nil {
+		t.Fatalf("expected untyped nil tx rejected, got (%v, %v)", tx, ok)
+	}
+
+	var typedNilDB *sql.DB
+	if tx, ok := TxFromContext(WithTx(ctx, typedNilDB)); ok || tx != nil {
+		t.Fatalf("expected typed-nil *sql.DB rejected, got (%v, %v)", tx, ok)
+	}
+	var typedNilTx *sql.Tx
+	if tx, ok := TxFromContext(WithTx(ctx, typedNilTx)); ok || tx != nil {
+		t.Fatalf("expected typed-nil *sql.Tx rejected, got (%v, %v)", tx, ok)
+	}
+
+	validDB := &sql.DB{}
+	ctxWithValid := WithTx(ctx, validDB)
+	if tx, ok := TxFromContext(ctxWithValid); !ok || tx != validDB {
+		t.Fatalf("expected valid *sql.DB retained, got (%v, %v)", tx, ok)
+	}
+	if tx, ok := TxFromContext(WithTx(ctxWithValid, typedNilDB)); ok || tx != nil {
+		t.Fatalf("expected typed-nil WithTx to clear outer tx, got (%v, %v)", tx, ok)
+	}
+	if tx, ok := TxFromContext(WithTx(ctxWithValid, typedNilTx)); ok || tx != nil {
+		t.Fatalf("expected typed-nil *sql.Tx WithTx to clear outer tx, got (%v, %v)", tx, ok)
+	}
+}
+
+func TestHTTPIdempotencyStreamingOverflowAndBoundary(t *testing.T) {
+	t.Parallel()
+
+	// Verify responseRecorder releases its internal buffer upon overflow.
+	underlying := httptest.NewRecorder()
+	rec := newResponseRecorder(underlying, 10)
+	rec.Header().Set("X-Stream", "yes")
+	rec.WriteHeader(http.StatusCreated)
+	if _, err := rec.Write([]byte("123456")); err != nil {
+		t.Fatalf("chunk 1 write: %v", err)
+	}
+	if rec.overflowed || underlying.Body.Len() != 0 {
+		t.Fatal("expected chunk 1 to stay buffered")
+	}
+	if _, err := rec.Write([]byte("7890ab")); err != nil {
+		t.Fatalf("chunk 2 write: %v", err)
+	}
+	if !rec.overflowed || rec.body.Cap() != 0 {
+		t.Fatalf("expected overflow and released buffer, got overflowed=%v cap=%d", rec.overflowed, rec.body.Cap())
+	}
+	if _, err := rec.Write([]byte("cdef")); err != nil {
+		t.Fatalf("chunk 3 write: %v", err)
+	}
+	if underlying.Code != http.StatusCreated || underlying.Header().Get("X-Stream") != "yes" || underlying.Body.String() != "1234567890abcdef" {
+		t.Fatalf("unexpected streamed output: code=%d hdr=%v body=%q", underlying.Code, underlying.Header(), underlying.Body.String())
+	}
+
+	// Verify middleware streaming overflow releases key and exact boundary is cached.
+	store := NewMemoryStore()
+	var calls atomic.Int32
+	handler := HTTPMiddleware(IdempotencyConfig{
+		Store:                store,
+		MaxResponseBodyBytes: 10,
+	})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		switch r.URL.Query().Get("mode") {
+		case "overflow":
+			w.Header().Set("X-Mode", "stream")
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte("123456"))
+			_, _ = w.Write([]byte("7890ab"))
+			_, _ = w.Write([]byte("cdef"))
+		case "exact":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte("0123456789"))
+		case "panic-after-overflow":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("12345678901"))
+			if n == 1 {
+				panic("boom after overflow")
+			}
+		}
+	}))
+
+	// Multi-chunk overflow passes full response and releases key (not replayed).
+	reqO1 := httptest.NewRequest(http.MethodPost, "/s?mode=overflow", nil)
+	reqO1.Header.Set("Idempotency-Key", "k-overflow")
+	rrO1 := httptest.NewRecorder()
+	handler.ServeHTTP(rrO1, reqO1)
+	if rrO1.Code != http.StatusAccepted || rrO1.Header().Get("X-Mode") != "stream" || rrO1.Body.String() != "1234567890abcdef" {
+		t.Fatalf("unexpected overflow response: code=%d hdr=%v body=%q", rrO1.Code, rrO1.Header(), rrO1.Body.String())
+	}
+	reqO2 := httptest.NewRequest(http.MethodPost, "/s?mode=overflow", nil)
+	reqO2.Header.Set("Idempotency-Key", "k-overflow")
+	rrO2 := httptest.NewRecorder()
+	handler.ServeHTTP(rrO2, reqO2)
+	if rrO2.Header().Get("X-Idempotent-Replayed") != "" {
+		t.Fatal("overflowed response must not be cached")
+	}
+
+	// Exact boundary (10 bytes == MaxResponseBodyBytes) is cached and replayed.
+	reqE1 := httptest.NewRequest(http.MethodPost, "/s?mode=exact", nil)
+	reqE1.Header.Set("Idempotency-Key", "k-exact")
+	rrE1 := httptest.NewRecorder()
+	handler.ServeHTTP(rrE1, reqE1)
+	if rrE1.Code != http.StatusCreated || rrE1.Body.String() != "0123456789" {
+		t.Fatalf("unexpected exact response: code=%d body=%q", rrE1.Code, rrE1.Body.String())
+	}
+	reqE2 := httptest.NewRequest(http.MethodPost, "/s?mode=exact", nil)
+	reqE2.Header.Set("Idempotency-Key", "k-exact")
+	rrE2 := httptest.NewRecorder()
+	handler.ServeHTTP(rrE2, reqE2)
+	if rrE2.Code != http.StatusCreated || rrE2.Header().Get("X-Idempotent-Replayed") != "true" || rrE2.Body.String() != "0123456789" {
+		t.Fatalf("expected exact boundary replay, got code=%d hdr=%v body=%q", rrE2.Code, rrE2.Header(), rrE2.Body.String())
+	}
+
+	// Panic after overflow still releases lock so retry succeeds.
+	calls.Store(0)
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected panic to propagate")
+			}
+		}()
+		reqP := httptest.NewRequest(http.MethodPost, "/s?mode=panic-after-overflow", nil)
+		reqP.Header.Set("Idempotency-Key", "k-panic-overflow")
+		handler.ServeHTTP(httptest.NewRecorder(), reqP)
+	}()
+	reqP2 := httptest.NewRequest(http.MethodPost, "/s?mode=panic-after-overflow", nil)
+	reqP2.Header.Set("Idempotency-Key", "k-panic-overflow")
+	rrP2 := httptest.NewRecorder()
+	handler.ServeHTTP(rrP2, reqP2)
+	if rrP2.Code != http.StatusOK || rrP2.Body.String() != "12345678901" {
+		t.Fatalf("expected retry after panic-overflow to succeed, got code=%d body=%q", rrP2.Code, rrP2.Body.String())
+	}
 }

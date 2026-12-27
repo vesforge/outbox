@@ -168,7 +168,7 @@ func HTTPMiddleware(rawCfg IdempotencyConfig) func(http.Handler) http.Handler {
 				}
 			}
 
-			rec := newResponseRecorder()
+			rec := newResponseRecorder(w, cfg.MaxResponseBodyBytes)
 			completed := false
 			defer func() {
 				if !completed {
@@ -181,7 +181,7 @@ func HTTPMiddleware(rawCfg IdempotencyConfig) func(http.Handler) http.Handler {
 
 			status := rec.statusCode()
 			respBytes := rec.body.Bytes()
-			if status >= http.StatusInternalServerError || int64(len(respBytes)) > cfg.MaxResponseBodyBytes {
+			if status >= http.StatusInternalServerError || rec.overflowed || int64(len(respBytes)) > cfg.MaxResponseBodyBytes {
 				release()
 			} else {
 				compCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), defaultIdempotencyStoreTimeout)
@@ -192,7 +192,9 @@ func HTTPMiddleware(rawCfg IdempotencyConfig) func(http.Handler) http.Handler {
 				}
 			}
 
-			writeRecordedResponse(w, rec)
+			if !rec.overflowed {
+				writeRecordedResponse(w, rec)
+			}
 		})
 	}
 }
@@ -305,20 +307,28 @@ func filterHeaders(src http.Header) http.Header {
 }
 
 type responseRecorder struct {
-	headers     http.Header
-	body        bytes.Buffer
-	status      int
-	wroteHeader bool
+	w            http.ResponseWriter
+	headers      http.Header
+	body         bytes.Buffer
+	status       int
+	wroteHeader  bool
+	maxBodyBytes int64
+	overflowed   bool
 }
 
-func newResponseRecorder() *responseRecorder {
+func newResponseRecorder(w http.ResponseWriter, maxBodyBytes int64) *responseRecorder {
 	return &responseRecorder{
-		headers: make(http.Header),
-		status:  http.StatusOK,
+		w:            w,
+		headers:      make(http.Header),
+		status:       http.StatusOK,
+		maxBodyBytes: maxBodyBytes,
 	}
 }
 
 func (r *responseRecorder) Header() http.Header {
+	if r.overflowed {
+		return r.w.Header()
+	}
 	return r.headers
 }
 
@@ -336,6 +346,24 @@ func (r *responseRecorder) WriteHeader(code int) {
 func (r *responseRecorder) Write(p []byte) (int, error) {
 	if !r.wroteHeader {
 		r.WriteHeader(http.StatusOK)
+	}
+	if r.overflowed {
+		return r.w.Write(p)
+	}
+	if r.maxBodyBytes > 0 && int64(len(p)) > r.maxBodyBytes-int64(r.body.Len()) {
+		r.overflowed = true
+		copyHeaders(r.w.Header(), r.headers)
+		r.w.WriteHeader(r.statusCode())
+		if r.body.Len() > 0 {
+			_, flushErr := r.w.Write(r.body.Bytes())
+			r.body = bytes.Buffer{}
+			if flushErr != nil {
+				return 0, flushErr
+			}
+		} else {
+			r.body = bytes.Buffer{}
+		}
+		return r.w.Write(p)
 	}
 	return r.body.Write(p)
 }
