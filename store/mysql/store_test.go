@@ -375,3 +375,223 @@ func TestIdempotencyAcquireLifecycle(t *testing.T) {
 		})
 	}
 }
+
+func TestIdempotencyAcquireRetriesAndTxIsolation(t *testing.T) {
+	now := time.Date(2026, 12, 27, 5, 0, 0, 0, time.UTC)
+	cols := []string{"request_hash", "status", "response_status", "response_headers", "response_body", "locked_until", "expires_at"}
+
+	t.Run("insert runs outside tx and select runs inside tx", func(t *testing.T) {
+		state := &mockDBState{
+			execFn: func(query string, _ []driver.NamedValue, inTx bool) (driver.Result, error) {
+				if strings.Contains(query, "INSERT IGNORE INTO") {
+					if inTx {
+						t.Fatal("expected INSERT IGNORE to run outside transaction")
+					}
+					return driver.RowsAffected(0), nil
+				}
+				if !inTx {
+					t.Fatal("expected reclaim UPDATE to run inside transaction")
+				}
+				return driver.RowsAffected(1), nil
+			},
+			queryFn: func(_ string, _ []driver.NamedValue, inTx bool) (driver.Rows, error) {
+				if !inTx {
+					t.Fatal("expected SELECT ... FOR UPDATE to run inside transaction")
+				}
+				return &mockRows{
+					cols: cols,
+					data: [][]driver.Value{{
+						"hash-ok", "in_progress", int64(0), []byte(`{}`), nil,
+						now.Add(-time.Second), now.Add(time.Hour),
+					}},
+				}, nil
+			},
+		}
+
+		db := newMockSQLDB(t, state)
+		store, _ := New(db)
+
+		res, err := store.Idempotency().Acquire(context.Background(), "POST /orders", "k-1", "hash-ok", now, now.Add(30*time.Second), now.Add(time.Hour))
+		if err != nil {
+			t.Fatalf("Acquire: %v", err)
+		}
+		if !res.Acquired {
+			t.Fatal("expected Acquired=true on expired lease reclaim")
+		}
+	})
+
+	t.Run("retries on sql.ErrNoRows after concurrent release", func(t *testing.T) {
+		var insertCalls int
+		var selectCalls int
+		state := &mockDBState{
+			execFn: func(query string, _ []driver.NamedValue, inTx bool) (driver.Result, error) {
+				if strings.Contains(query, "INSERT IGNORE INTO") {
+					if inTx {
+						t.Fatal("expected INSERT IGNORE outside tx")
+					}
+					insertCalls++
+					if insertCalls == 1 {
+						return driver.RowsAffected(0), nil
+					}
+					return driver.RowsAffected(1), nil
+				}
+				return driver.RowsAffected(1), nil
+			},
+			queryFn: func(_ string, _ []driver.NamedValue, inTx bool) (driver.Rows, error) {
+				if !inTx {
+					t.Fatal("expected SELECT ... FOR UPDATE inside tx")
+				}
+				selectCalls++
+				return &mockRows{cols: cols}, nil
+			},
+		}
+
+		db := newMockSQLDB(t, state)
+		store, _ := New(db)
+
+		res, err := store.Idempotency().Acquire(context.Background(), "POST /orders", "k-race", "hash-ok", now, now.Add(30*time.Second), now.Add(time.Hour))
+		if err != nil {
+			t.Fatalf("Acquire: %v", err)
+		}
+		if !res.Acquired {
+			t.Fatal("expected Acquired=true after retry")
+		}
+		if insertCalls != 2 || selectCalls != 1 {
+			t.Fatalf("expected 2 inserts and 1 select, got inserts=%d selects=%d", insertCalls, selectCalls)
+		}
+	})
+
+	t.Run("retries on MySQL deadlock 1213 in select and succeeds", func(t *testing.T) {
+		var insertCalls int
+		var selectCalls int
+		state := &mockDBState{
+			execFn: func(query string, _ []driver.NamedValue, _ bool) (driver.Result, error) {
+				if strings.Contains(query, "INSERT IGNORE INTO") {
+					insertCalls++
+				}
+				return driver.RowsAffected(0), nil
+			},
+			queryFn: func(_ string, _ []driver.NamedValue, _ bool) (driver.Rows, error) {
+				selectCalls++
+				if selectCalls <= 2 {
+					return nil, errors.New("Error 1213 (40001): Deadlock found when trying to get lock; try restarting transaction")
+				}
+				return &mockRows{
+					cols: cols,
+					data: [][]driver.Value{{
+						"hash-ok", "completed", int64(201), []byte(`{}`), []byte(`{"id":"1"}`),
+						now.Add(time.Minute), now.Add(time.Hour),
+					}},
+				}, nil
+			},
+		}
+
+		db := newMockSQLDB(t, state)
+		store, _ := New(db)
+
+		res, err := store.Idempotency().Acquire(context.Background(), "POST /orders", "k-deadlock", "hash-ok", now, now.Add(30*time.Second), now.Add(time.Hour))
+		if err != nil {
+			t.Fatalf("Acquire: %v", err)
+		}
+		if res.Acquired || res.Entry.ResponseStatus != http.StatusCreated {
+			t.Fatalf("expected replayed 201 entry, got %+v", res)
+		}
+		if insertCalls != 3 || selectCalls != 3 {
+			t.Fatalf("expected 3 attempts, got inserts=%d selects=%d", insertCalls, selectCalls)
+		}
+	})
+
+	t.Run("retries on MySQL deadlock in insert and reclaim update", func(t *testing.T) {
+		var insertCalls int
+		var updateCalls int
+		state := &mockDBState{
+			execFn: func(query string, _ []driver.NamedValue, _ bool) (driver.Result, error) {
+				if strings.Contains(query, "INSERT IGNORE INTO") {
+					insertCalls++
+					if insertCalls == 1 {
+						return nil, errors.New("Error 1213: Deadlock found when trying to get lock")
+					}
+					return driver.RowsAffected(0), nil
+				}
+				updateCalls++
+				if updateCalls == 1 {
+					return nil, errors.New("Deadlock found when trying to get lock; try restarting transaction")
+				}
+				return driver.RowsAffected(1), nil
+			},
+			queryFn: func(_ string, _ []driver.NamedValue, _ bool) (driver.Rows, error) {
+				return &mockRows{
+					cols: cols,
+					data: [][]driver.Value{{
+						"hash-ok", "in_progress", int64(0), []byte(`{}`), nil,
+						now.Add(-time.Second), now.Add(time.Hour),
+					}},
+				}, nil
+			},
+		}
+
+		db := newMockSQLDB(t, state)
+		store, _ := New(db)
+
+		res, err := store.Idempotency().Acquire(context.Background(), "POST /orders", "k-update-dl", "hash-ok", now, now.Add(30*time.Second), now.Add(time.Hour))
+		if err != nil {
+			t.Fatalf("Acquire: %v", err)
+		}
+		if !res.Acquired {
+			t.Fatal("expected Acquired=true after insert and update deadlock retries")
+		}
+		if insertCalls != 3 || updateCalls != 2 {
+			t.Fatalf("expected 3 inserts and 2 updates, got inserts=%d updates=%d", insertCalls, updateCalls)
+		}
+	})
+
+	t.Run("stops after maxAcquireAttempts on persistent deadlock", func(t *testing.T) {
+		var selectCalls int
+		state := &mockDBState{
+			execFn: func(_ string, _ []driver.NamedValue, _ bool) (driver.Result, error) {
+				return driver.RowsAffected(0), nil
+			},
+			queryFn: func(_ string, _ []driver.NamedValue, _ bool) (driver.Rows, error) {
+				selectCalls++
+				return nil, errors.New("Error 1213: Deadlock found")
+			},
+		}
+
+		db := newMockSQLDB(t, state)
+		store, _ := New(db)
+
+		_, err := store.Idempotency().Acquire(context.Background(), "POST /orders", "k-fail", "hash-ok", now, now.Add(30*time.Second), now.Add(time.Hour))
+		if err == nil || !strings.Contains(err.Error(), "1213") {
+			t.Fatalf("expected deadlock error after exhausting retries, got %v", err)
+		}
+		if selectCalls != maxAcquireAttempts {
+			t.Fatalf("expected %d attempts, got %d", maxAcquireAttempts, selectCalls)
+		}
+	})
+
+	t.Run("stops on context cancellation during deadlock backoff", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var selectCalls int
+		state := &mockDBState{
+			execFn: func(_ string, _ []driver.NamedValue, _ bool) (driver.Result, error) {
+				return driver.RowsAffected(0), nil
+			},
+			queryFn: func(_ string, _ []driver.NamedValue, _ bool) (driver.Rows, error) {
+				selectCalls++
+				cancel()
+				return nil, errors.New("Error 1213: Deadlock found")
+			},
+		}
+
+		db := newMockSQLDB(t, state)
+		store, _ := New(db)
+
+		_, err := store.Idempotency().Acquire(ctx, "POST /orders", "k-cancel", "hash-ok", now, now.Add(30*time.Second), now.Add(time.Hour))
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if selectCalls != 1 {
+			t.Fatalf("expected 1 attempt before cancel, got %d", selectCalls)
+		}
+	})
+}

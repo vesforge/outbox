@@ -2,13 +2,18 @@ package mysql
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/vesforge/outbox/core"
 )
+
+const maxAcquireAttempts = 8
 
 var _ core.IdempotencyStore = (*IdempotencyStore)(nil)
 
@@ -17,19 +22,46 @@ type IdempotencyStore struct {
 	store *Store
 }
 
-// Acquire claims an idempotency key inside a transaction, reclaiming expired rows/leases when safe.
+// Acquire claims an idempotency key, reclaiming expired rows/leases when safe.
 func (s *IdempotencyStore) Acquire(ctx context.Context, scope, key, requestHash string, now, lockedUntil, expiresAt time.Time) (core.AcquireResult, error) {
-	tx, err := s.store.db.BeginTx(ctx, nil)
-	if err != nil {
-		return core.AcquireResult{}, fmt.Errorf("mysql: begin idempotency tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
 	table := s.store.tableName("idempotency_keys")
 	nowUTC := now.UTC()
 	lockedUTC := lockedUntil.UTC()
 	expiresUTC := expiresAt.UTC()
 
+	var (
+		res core.AcquireResult
+		err error
+	)
+	for attempt := 0; attempt < maxAcquireAttempts; attempt++ {
+		res, err = s.acquireAttempt(ctx, table, scope, key, requestHash, nowUTC, lockedUTC, expiresUTC)
+		if err == nil {
+			return res, nil
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			if attempt == maxAcquireAttempts-1 {
+				return core.AcquireResult{}, err
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return core.AcquireResult{}, ctxErr
+			}
+			continue
+		}
+		if isDeadlockError(err) {
+			if attempt == maxAcquireAttempts-1 {
+				return core.AcquireResult{}, err
+			}
+			if waitErr := sleepWithContext(ctx, 2*time.Millisecond*time.Duration(attempt+1)); waitErr != nil {
+				return core.AcquireResult{}, waitErr
+			}
+			continue
+		}
+		return res, err
+	}
+	return res, err
+}
+
+func (s *IdempotencyStore) acquireAttempt(ctx context.Context, table, scope, key, requestHash string, nowUTC, lockedUTC, expiresUTC time.Time) (core.AcquireResult, error) {
 	insertQuery := fmt.Sprintf(`
 		INSERT IGNORE INTO %s (
 			scope, idempotency_key, request_hash, status,
@@ -38,7 +70,9 @@ func (s *IdempotencyStore) Acquire(ctx context.Context, scope, key, requestHash 
 		) VALUES (?, ?, ?, 'in_progress', 0, '{}', NULL, ?, ?)
 	`, table)
 
-	res, err := tx.ExecContext(ctx, insertQuery, scope, key, requestHash, lockedUTC, expiresUTC)
+	// Run INSERT IGNORE in autocommit mode so a duplicate key never acquires
+	// a transaction-scoped shared lock before SELECT ... FOR UPDATE.
+	res, err := s.store.db.ExecContext(ctx, insertQuery, scope, key, requestHash, lockedUTC, expiresUTC)
 	if err != nil {
 		return core.AcquireResult{}, fmt.Errorf("mysql: insert idempotency key: %w", err)
 	}
@@ -47,9 +81,6 @@ func (s *IdempotencyStore) Acquire(ctx context.Context, scope, key, requestHash 
 		return core.AcquireResult{}, fmt.Errorf("mysql: idempotency rows affected: %w", err)
 	}
 	if affected > 0 {
-		if err := tx.Commit(); err != nil {
-			return core.AcquireResult{}, fmt.Errorf("mysql: commit idempotency insert: %w", err)
-		}
 		return core.AcquireResult{
 			Acquired: true,
 			Entry: core.IdempotencyEntry{
@@ -62,6 +93,12 @@ func (s *IdempotencyStore) Acquire(ctx context.Context, scope, key, requestHash 
 			},
 		}, nil
 	}
+
+	tx, err := s.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return core.AcquireResult{}, fmt.Errorf("mysql: begin idempotency tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
 
 	selectQuery := fmt.Sprintf(`
 		SELECT request_hash, status, response_status, response_headers, response_body, locked_until, expires_at
@@ -143,6 +180,28 @@ func (s *IdempotencyStore) Acquire(ctx context.Context, scope, key, requestHash 
 		return core.AcquireResult{Acquired: false, Entry: entry}, nil
 	}
 	return core.AcquireResult{Acquired: false, Entry: entry}, core.ErrIdempotencyConflict
+}
+
+func isDeadlockError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "1213") || strings.Contains(msg, "Deadlock")
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 // Complete stores the final HTTP response for an acquired idempotency key.
