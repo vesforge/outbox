@@ -2,9 +2,23 @@ package core
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"net/http"
 	"time"
 )
+
+// DefaultPruneLimit is applied by stores when a prune limit <= 0 is provided.
+const DefaultPruneLimit = 1000
+
+// GenerateLockToken returns a random 32-hex-character fencing token for idempotency locks.
+func GenerateLockToken() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
 
 // Clock supplies the current time for scheduling, leases, and expiration.
 type Clock interface {
@@ -14,6 +28,7 @@ type Clock interface {
 // RealClock returns wall-clock UTC time.
 type RealClock struct{}
 
+// Now returns the current UTC wall-clock time.
 func (RealClock) Now() time.Time {
 	return time.Now().UTC()
 }
@@ -24,21 +39,21 @@ type OutboxStore interface {
 	ClaimBatch(ctx context.Context, workerID string, limit int, leaseDuration time.Duration, now time.Time) ([]Record, error)
 	MarkPublished(ctx context.Context, id string, workerID string, publishedAt time.Time) error
 	MarkFailed(ctx context.Context, id string, workerID string, errMsg string, nextAvailableAt time.Time, dead bool) error
-	Prune(ctx context.Context, publishedBefore time.Time, limit int) (int64, error)
+	PruneOutbox(ctx context.Context, publishedBefore time.Time, limit int) (int64, error)
 }
 
 // InboxStore tracks processed message IDs per consumer group.
 type InboxStore interface {
 	RecordIfAbsent(ctx context.Context, consumerGroup, messageID, topic string, processedAt, expiresAt time.Time) (bool, error)
-	Prune(ctx context.Context, expiredBefore time.Time, limit int) (int64, error)
+	PruneInbox(ctx context.Context, expiredBefore time.Time, limit int) (int64, error)
 }
 
 // IdempotencyStore manages distributed locks and cached responses for HTTP idempotency keys.
 type IdempotencyStore interface {
 	Acquire(ctx context.Context, scope, key, requestHash string, now, lockedUntil, expiresAt time.Time) (AcquireResult, error)
-	Complete(ctx context.Context, scope, key string, status int, headers http.Header, body []byte, expiresAt time.Time) error
-	Release(ctx context.Context, scope, key string) error
-	Prune(ctx context.Context, expiredBefore time.Time, limit int) (int64, error)
+	Complete(ctx context.Context, scope, key, lockToken string, status int, headers http.Header, body []byte, expiresAt time.Time) error
+	Release(ctx context.Context, scope, key, lockToken string) error
+	PruneIdempotency(ctx context.Context, expiredBefore time.Time, limit int) (int64, error)
 }
 
 // Publisher delivers an outbox record to a downstream transport or broker.

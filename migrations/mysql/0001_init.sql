@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS outbox_messages (
     created_at    DATETIME(6) NOT NULL,
     published_at  DATETIME(6) NULL,
     INDEX idx_outbox_messages_poll (status, available_at, id),
+    INDEX idx_outbox_messages_lease (status, locked_until, id),
     INDEX idx_outbox_messages_published_at (status, published_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -35,6 +36,7 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
     response_status  INT NOT NULL DEFAULT 0,
     response_headers JSON NOT NULL,
     response_body    LONGBLOB NULL,
+    lock_token       VARCHAR(64) NOT NULL DEFAULT '',
     locked_until     DATETIME(6) NOT NULL,
     expires_at       DATETIME(6) NOT NULL,
     PRIMARY KEY (scope, idempotency_key),

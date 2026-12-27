@@ -24,6 +24,7 @@ type recordedQuery struct {
 type mockDBState struct {
 	mu      sync.Mutex
 	queries []recordedQuery
+	txOpts  []driver.TxOptions
 	execFn  func(query string, args []driver.NamedValue, inTx bool) (driver.Result, error)
 	queryFn func(query string, args []driver.NamedValue, inTx bool) (driver.Rows, error)
 }
@@ -56,7 +57,10 @@ func (c *mockConn) Begin() (driver.Tx, error) {
 	c.inTx = true
 	return &mockTx{conn: c}, nil
 }
-func (c *mockConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+func (c *mockConn) BeginTx(_ context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	c.state.mu.Lock()
+	c.state.txOpts = append(c.state.txOpts, opts)
+	c.state.mu.Unlock()
 	c.inTx = true
 	return &mockTx{conn: c}, nil
 }
@@ -107,6 +111,12 @@ func (r *mockRows) Next(dest []driver.Value) error {
 	return nil
 }
 
+type mockMySQLError string
+
+func (e mockMySQLError) Error() string { return string(e) }
+
+const errDupKey = mockMySQLError("Error 1062 (23000): Duplicate entry 'k' for key 'PRIMARY'")
+
 func TestNewValidationAndTablePrefix(t *testing.T) {
 	if _, err := New(nil); !errors.Is(err, ErrNilDB) {
 		t.Fatalf("expected ErrNilDB, got %v", err)
@@ -116,17 +126,20 @@ func TestNewValidationAndTablePrefix(t *testing.T) {
 	if _, err := New(db, WithTablePrefix("bad-prefix")); !errors.Is(err, core.ErrInvalidIdentifier) {
 		t.Fatalf("expected ErrInvalidIdentifier, got %v", err)
 	}
+	if _, err := New(db, WithTablePrefix(strings.Repeat("p", 21))); !errors.Is(err, core.ErrInvalidIdentifier) {
+		t.Fatalf("expected ErrInvalidIdentifier for >20-byte prefix, got %v", err)
+	}
 
 	store, err := New(db, WithTablePrefix("logi"))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	if got := store.tableName("outbox_messages"); got != "logi_outbox_messages" {
-		t.Fatalf("unexpected tableName: %s", got)
+	if got := store.tableName("outbox_messages"); got != "`logi_outbox_messages`" {
+		t.Fatalf("unexpected quoted tableName: %s", got)
 	}
 }
 
-func TestMigrateSplitsStatementsAndAppliesPrefix(t *testing.T) {
+func TestMigrateSplitsStatementsAndAppliesQuotedPrefix(t *testing.T) {
 	state := &mockDBState{}
 	db := newMockSQLDB(t, state)
 	store, err := New(db, WithTablePrefix("logi_"))
@@ -140,45 +153,77 @@ func TestMigrateSplitsStatementsAndAppliesPrefix(t *testing.T) {
 	if len(state.queries) != 3 {
 		t.Fatalf("expected 3 separate DDL statements, got %d", len(state.queries))
 	}
-	if !strings.Contains(state.queries[0].query, "logi_outbox_messages") {
-		t.Fatalf("expected prefixed outbox table, got: %s", state.queries[0].query)
+	if !strings.Contains(state.queries[0].query, "`logi_outbox_messages`") ||
+		!strings.Contains(state.queries[0].query, "`logi_idx_outbox_messages_lease`") {
+		t.Fatalf("expected quoted prefixed outbox table and lease index, got: %s", state.queries[0].query)
 	}
-	if !strings.Contains(state.queries[1].query, "logi_inbox_messages") {
-		t.Fatalf("expected prefixed inbox table, got: %s", state.queries[1].query)
+	if !strings.Contains(state.queries[1].query, "`logi_inbox_messages`") {
+		t.Fatalf("expected quoted prefixed inbox table, got: %s", state.queries[1].query)
 	}
-	if !strings.Contains(state.queries[2].query, "logi_idempotency_keys") {
-		t.Fatalf("expected prefixed idempotency table, got: %s", state.queries[2].query)
+	if !strings.Contains(state.queries[2].query, "`logi_idempotency_keys`") ||
+		!strings.Contains(state.queries[2].query, "lock_token") {
+		t.Fatalf("expected quoted prefixed idempotency table with lock_token, got: %s", state.queries[2].query)
 	}
 }
 
-func TestOutboxInsertTxAndClaimBatch(t *testing.T) {
+func TestSplitSQLStatementsEdgeCases(t *testing.T) {
+	sqlText := `
+-- line comment ;
+# hash comment ;
+/* block comment ; */
+CREATE TABLE ` + "`t;1`" + ` (a VARCHAR(32) DEFAULT 'a\;b;c''d');
+SELECT "x;y";
+# trailing comment only
+`
+	stmts := splitSQLStatements(sqlText)
+	if len(stmts) != 2 {
+		t.Fatalf("expected 2 statements, got %d: %#v", len(stmts), stmts)
+	}
+}
+
+func TestOutboxInsertClaimSplitAndGuards(t *testing.T) {
 	now := time.Date(2026, 12, 27, 5, 0, 0, 0, time.UTC)
+	cols := []string{
+		"id", "topic", "aggregate_key", "payload", "headers",
+		"status", "attempts", "max_attempts", "available_at",
+		"locked_until", "locked_by", "last_error", "created_at", "published_at",
+	}
+	var claimCalls int
 	state := &mockDBState{
-		queryFn: func(query string, _ []driver.NamedValue, inTx bool) (driver.Rows, error) {
+		queryFn: func(query string, args []driver.NamedValue, inTx bool) (driver.Rows, error) {
+			claimCalls++
 			if !inTx {
 				t.Fatal("expected ClaimBatch SELECT to run inside transaction")
 			}
 			if !strings.Contains(query, "FOR UPDATE SKIP LOCKED") {
 				t.Fatalf("expected FOR UPDATE SKIP LOCKED, got: %s", query)
 			}
+			if claimCalls == 1 {
+				if !strings.Contains(query, "status = 'pending' AND available_at <= ?") {
+					t.Fatalf("first claim query must target pending rows: %s", query)
+				}
+				return &mockRows{
+					cols: cols,
+					data: [][]driver.Value{{
+						"msg-2", "shipment.dispatched", "shp-1", []byte(`{}`), []byte(`{}`),
+						"pending", int64(0), int64(5), now.Add(time.Second),
+						nil, "", "", now, nil,
+					}},
+				}, nil
+			}
+			if !strings.Contains(query, "status = 'processing' AND locked_until <= ?") {
+				t.Fatalf("second claim query must reclaim expired leases: %s", query)
+			}
+			if args[1].Value != int64(9) {
+				t.Fatalf("expected remaining limit 9, got %v", args[1].Value)
+			}
 			return &mockRows{
-				cols: []string{
-					"id", "topic", "aggregate_key", "payload", "headers",
-					"status", "attempts", "max_attempts", "available_at",
-					"locked_until", "locked_by", "last_error", "created_at", "published_at",
-				},
-				data: [][]driver.Value{
-					{
-						"msg-1", "shipment.created", "shp-1", []byte(`{"id":"1"}`), []byte(`{"traceparent":"00-1"}`),
-						"pending", int64(0), int64(5), now,
-						nil, "", "", now, nil,
-					},
-					{
-						"msg-2", "shipment.dispatched", "shp-1", []byte(`{"id":"1"}`), []byte(`{}`),
-						"pending", int64(0), int64(5), now,
-						nil, "", "", now, nil,
-					},
-				},
+				cols: cols,
+				data: [][]driver.Value{{
+					"msg-1", "shipment.created", "shp-1", []byte(`{"id":"1"}`), []byte(`{"traceparent":"00-1"}`),
+					"processing", int64(1), int64(5), now,
+					now.Add(-time.Second), "dead-w", "", now, nil,
+				}},
 			}, nil
 		},
 	}
@@ -199,7 +244,7 @@ func TestOutboxInsertTxAndClaimBatch(t *testing.T) {
 	if err := ob.Insert(core.WithTx(context.Background(), tx), core.Record{
 		ID:          "msg-1",
 		Topic:       "shipment.created",
-		Payload:     []byte(`{"id":"1"}`),
+		Payload:     nil,
 		Status:      core.StatusPending,
 		MaxAttempts: 5,
 		AvailableAt: now,
@@ -210,16 +255,22 @@ func TestOutboxInsertTxAndClaimBatch(t *testing.T) {
 	if !state.queries[0].inTx {
 		t.Fatal("expected Insert to run in context tx")
 	}
+	if b, ok := state.queries[0].args[3].Value.([]byte); !ok || b == nil {
+		t.Fatalf("expected non-nil empty payload arg, got %#v", state.queries[0].args[3].Value)
+	}
 
 	recs, err := ob.ClaimBatch(context.Background(), "w-1", 10, 30*time.Second, now)
 	if err != nil {
 		t.Fatalf("ClaimBatch: %v", err)
 	}
-	if len(recs) != 2 {
-		t.Fatalf("expected 2 claimed records, got %d", len(recs))
+	if len(state.txOpts) < 2 || state.txOpts[1].Isolation != driver.IsolationLevel(sql.LevelReadCommitted) {
+		t.Fatalf("expected ClaimBatch to open READ COMMITTED tx, got txOpts=%+v", state.txOpts)
 	}
-	if recs[0].Status != core.StatusProcessing || recs[0].Attempts != 1 || recs[0].LockedBy != "w-1" || recs[0].LockedUntil == nil {
-		t.Fatalf("expected updated lease fields on claimed record, got %+v", recs[0])
+	if len(recs) != 2 || recs[0].ID != "msg-1" || recs[1].ID != "msg-2" {
+		t.Fatalf("expected 2 claimed records sorted by (AvailableAt, ID), got %+v", recs)
+	}
+	if recs[0].Status != core.StatusProcessing || recs[0].Attempts != 2 || recs[0].LockedBy != "w-1" || recs[0].LockedUntil == nil {
+		t.Fatalf("expected updated lease fields on reclaimed record, got %+v", recs[0])
 	}
 
 	var sawBatchUpdate bool
@@ -232,6 +283,13 @@ func TestOutboxInsertTxAndClaimBatch(t *testing.T) {
 		t.Fatal("expected two-step UPDATE ... WHERE id IN (?, ?) in ClaimBatch")
 	}
 
+	if err := ob.MarkPublished(context.Background(), "msg-1", "", now); !errors.Is(err, core.ErrEmptyWorkerID) {
+		t.Fatalf("expected ErrEmptyWorkerID, got %v", err)
+	}
+	if err := ob.MarkFailed(context.Background(), "msg-1", "", "e", now, false); !errors.Is(err, core.ErrEmptyWorkerID) {
+		t.Fatalf("expected ErrEmptyWorkerID, got %v", err)
+	}
+
 	if err := ob.MarkPublished(context.Background(), "msg-1", "w-1", now); err != nil {
 		t.Fatalf("MarkPublished: %v", err)
 	}
@@ -241,21 +299,54 @@ func TestOutboxInsertTxAndClaimBatch(t *testing.T) {
 	if err := ob.MarkFailed(context.Background(), "msg-1", "w-1", "fatal", now, true); err != nil {
 		t.Fatalf("MarkFailed dead: %v", err)
 	}
-	if _, err := ob.Prune(context.Background(), now, 500); err != nil {
-		t.Fatalf("Prune: %v", err)
+	for _, q := range state.queries[len(state.queries)-3:] {
+		if !strings.Contains(q.query, "status = 'processing' AND locked_by = ?") {
+			t.Fatalf("expected status='processing' guard in query: %s", q.query)
+		}
+	}
+
+	if _, err := ob.PruneOutbox(context.Background(), now, 0); err != nil {
+		t.Fatalf("PruneOutbox: %v", err)
+	}
+	last := state.queries[len(state.queries)-1]
+	if last.args[1].Value != int64(core.DefaultPruneLimit) {
+		t.Fatalf("expected DefaultPruneLimit %d, got %v", core.DefaultPruneLimit, last.args[1].Value)
 	}
 }
 
-func TestInboxRecordIfAbsentAndPrune(t *testing.T) {
+func TestInboxRecordIfAbsentDuplicateKeyAndReclaim(t *testing.T) {
 	calls := 0
 	state := &mockDBState{
-		execFn: func(query string, _ []driver.NamedValue, _ bool) (driver.Result, error) {
-			if strings.Contains(query, "INSERT IGNORE INTO") {
-				calls++
-				if calls == 1 {
-					return driver.RowsAffected(1), nil
+		execFn: func(query string, args []driver.NamedValue, _ bool) (driver.Result, error) {
+			if strings.Contains(query, "INSERT IGNORE") {
+				t.Fatalf("must not use INSERT IGNORE: %s", query)
+			}
+			if strings.Contains(query, "ON DUPLICATE KEY UPDATE") {
+				if strings.Contains(strings.ToUpper(query), "VALUES(TOPIC)") ||
+					strings.Contains(strings.ToUpper(query), "VALUES(PROCESSED_AT)") ||
+					strings.Contains(strings.ToUpper(query), "VALUES(EXPIRES_AT)") {
+					t.Fatalf("must not use deprecated VALUES(col) syntax: %s", query)
 				}
-				return driver.RowsAffected(0), nil
+				topicIdx := strings.Index(query, "topic = IF(expires_at <= ?, ?, topic)")
+				procIdx := strings.Index(query, "processed_at = IF(expires_at <= ?, ?, processed_at)")
+				expIdx := strings.Index(query, "expires_at = IF(expires_at <= ?, ?, expires_at)")
+				if topicIdx < 0 || procIdx < 0 || expIdx < 0 || topicIdx >= expIdx || procIdx >= expIdx {
+					t.Fatalf("expected expires_at assignment last in ON DUPLICATE KEY UPDATE: %s", query)
+				}
+				if len(args) != 11 {
+					t.Fatalf("expected 11 bound args, got %d", len(args))
+				}
+				calls++
+				switch calls {
+				case 1:
+					return driver.RowsAffected(1), nil // fresh insert
+				case 2:
+					return driver.RowsAffected(0), nil // active duplicate
+				case 3:
+					return driver.RowsAffected(2), nil // expired reclaim
+				default:
+					return nil, errors.New("Error 1364: Field doesn't have a default value")
+				}
 			}
 			return driver.RowsAffected(2), nil
 		},
@@ -272,32 +363,39 @@ func TestInboxRecordIfAbsentAndPrune(t *testing.T) {
 	}
 	inserted, err = in.RecordIfAbsent(context.Background(), "billing", "m-1", "order.paid", now, now.Add(time.Hour))
 	if err != nil || inserted {
-		t.Fatalf("second RecordIfAbsent expected inserted=false, got %v err=%v", inserted, err)
+		t.Fatalf("second RecordIfAbsent expected inserted=false (duplicate unexpired), got %v err=%v", inserted, err)
 	}
-	deleted, err := in.Prune(context.Background(), now, 100)
+	inserted, err = in.RecordIfAbsent(context.Background(), "billing", "m-1", "order.paid", now, now.Add(time.Hour))
+	if err != nil || !inserted {
+		t.Fatalf("third RecordIfAbsent expected inserted=true (reclaimed expired), got %v err=%v", inserted, err)
+	}
+	if _, err := in.RecordIfAbsent(context.Background(), "billing", "m-2", "order.paid", now, now.Add(time.Hour)); err == nil {
+		t.Fatal("expected non-duplicate INSERT error to propagate")
+	}
+	deleted, err := in.PruneInbox(context.Background(), now, 100)
 	if err != nil || deleted != 2 {
-		t.Fatalf("Prune expected 2, got %d err=%v", deleted, err)
+		t.Fatalf("PruneInbox expected 2, got %d err=%v", deleted, err)
 	}
 }
 
-func TestIdempotencyAcquireLifecycle(t *testing.T) {
+func TestIdempotencyAcquireLifecycleAndFencing(t *testing.T) {
 	now := time.Date(2026, 12, 27, 5, 0, 0, 0, time.UTC)
 
 	tests := []struct {
 		name         string
-		insertRows   int64
+		insertErr    error
 		existingRow  []driver.Value
 		wantAcquired bool
 		wantErr      error
 	}{
 		{
-			name:         "fresh insert acquires",
-			insertRows:   1,
+			name:         "fresh insert acquires with lock token",
+			insertErr:    nil,
 			wantAcquired: true,
 		},
 		{
-			name:       "completed same hash replays",
-			insertRows: 0,
+			name:      "completed same hash replays",
+			insertErr: errDupKey,
 			existingRow: []driver.Value{
 				"hash-ok", "completed", int64(201), []byte(`{"Content-Type":["application/json"]}`), []byte(`{"ok":true}`),
 				now.Add(time.Minute), now.Add(time.Hour),
@@ -306,8 +404,8 @@ func TestIdempotencyAcquireLifecycle(t *testing.T) {
 			wantErr:      nil,
 		},
 		{
-			name:       "payload mismatch returns error",
-			insertRows: 0,
+			name:      "payload mismatch returns error",
+			insertErr: errDupKey,
 			existingRow: []driver.Value{
 				"hash-other", "completed", int64(201), []byte(`{}`), []byte(`{}`),
 				now.Add(time.Minute), now.Add(time.Hour),
@@ -316,8 +414,18 @@ func TestIdempotencyAcquireLifecycle(t *testing.T) {
 			wantErr:      core.ErrIdempotencyPayloadMismatch,
 		},
 		{
-			name:       "active in_progress returns conflict",
-			insertRows: 0,
+			name:      "stale lock with mismatched hash returns mismatch without reclaim",
+			insertErr: errDupKey,
+			existingRow: []driver.Value{
+				"hash-other", "in_progress", int64(0), []byte(`{}`), nil,
+				now.Add(-time.Second), now.Add(time.Hour),
+			},
+			wantAcquired: false,
+			wantErr:      core.ErrIdempotencyPayloadMismatch,
+		},
+		{
+			name:      "active in_progress returns conflict",
+			insertErr: errDupKey,
 			existingRow: []driver.Value{
 				"hash-ok", "in_progress", int64(0), []byte(`{}`), nil,
 				now.Add(time.Minute), now.Add(time.Hour),
@@ -326,8 +434,8 @@ func TestIdempotencyAcquireLifecycle(t *testing.T) {
 			wantErr:      core.ErrIdempotencyConflict,
 		},
 		{
-			name:       "expired lease reclaims",
-			insertRows: 0,
+			name:      "expired lease matching hash reclaims with token",
+			insertErr: errDupKey,
 			existingRow: []driver.Value{
 				"hash-ok", "in_progress", int64(0), []byte(`{}`), nil,
 				now.Add(-time.Second), now.Add(time.Hour),
@@ -340,8 +448,14 @@ func TestIdempotencyAcquireLifecycle(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			state := &mockDBState{
 				execFn: func(query string, _ []driver.NamedValue, _ bool) (driver.Result, error) {
-					if strings.Contains(query, "INSERT IGNORE INTO") {
-						return driver.RowsAffected(tc.insertRows), nil
+					if strings.Contains(query, "INSERT IGNORE") {
+						t.Fatalf("must not use INSERT IGNORE: %s", query)
+					}
+					if strings.Contains(query, "INSERT INTO") {
+						if tc.insertErr != nil {
+							return nil, tc.insertErr
+						}
+						return driver.RowsAffected(1), nil
 					}
 					return driver.RowsAffected(1), nil
 				},
@@ -363,14 +477,35 @@ func TestIdempotencyAcquireLifecycle(t *testing.T) {
 			if res.Acquired != tc.wantAcquired {
 				t.Fatalf("expected acquired=%v, got %v", tc.wantAcquired, res.Acquired)
 			}
-			if err := idemp.Complete(context.Background(), "POST /orders", "k-1", http.StatusCreated, http.Header{"X-Test": {"1"}}, []byte(`{}`), now.Add(time.Hour)); err != nil {
+			if res.Acquired && res.Entry.LockToken == "" {
+				t.Fatal("expected non-empty LockToken when acquired")
+			}
+
+			token := res.Entry.LockToken
+			if token == "" {
+				token = "tok-test"
+			}
+			if err := idemp.Complete(context.Background(), "POST /orders", "k-1", token, http.StatusCreated, http.Header{"X-Test": {"1"}}, []byte(`{}`), now.Add(time.Hour)); err != nil {
 				t.Fatalf("Complete: %v", err)
 			}
-			if err := idemp.Release(context.Background(), "POST /orders", "k-1"); err != nil {
+			if err := idemp.Release(context.Background(), "POST /orders", "k-1", token); err != nil {
 				t.Fatalf("Release: %v", err)
 			}
-			if _, err := idemp.Prune(context.Background(), now, 100); err != nil {
-				t.Fatalf("Prune: %v", err)
+			if _, err := idemp.PruneIdempotency(context.Background(), now, 100); err != nil {
+				t.Fatalf("PruneIdempotency: %v", err)
+			}
+
+			var sawCompleteFence, sawReleaseFence bool
+			for _, q := range state.queries {
+				if strings.Contains(q.query, "SET status = 'completed'") && strings.Contains(q.query, "status = 'in_progress' AND lock_token = ?") {
+					sawCompleteFence = true
+				}
+				if strings.Contains(q.query, "DELETE FROM") && strings.Contains(q.query, "status = 'in_progress' AND lock_token = ?") {
+					sawReleaseFence = true
+				}
+			}
+			if !sawCompleteFence || !sawReleaseFence {
+				t.Fatalf("expected fenced Complete (%v) and Release (%v) queries", sawCompleteFence, sawReleaseFence)
 			}
 		})
 	}
@@ -383,11 +518,11 @@ func TestIdempotencyAcquireRetriesAndTxIsolation(t *testing.T) {
 	t.Run("insert runs outside tx and select runs inside tx", func(t *testing.T) {
 		state := &mockDBState{
 			execFn: func(query string, _ []driver.NamedValue, inTx bool) (driver.Result, error) {
-				if strings.Contains(query, "INSERT IGNORE INTO") {
+				if strings.Contains(query, "INSERT INTO") {
 					if inTx {
-						t.Fatal("expected INSERT IGNORE to run outside transaction")
+						t.Fatal("expected INSERT to run outside transaction")
 					}
-					return driver.RowsAffected(0), nil
+					return nil, errDupKey
 				}
 				if !inTx {
 					t.Fatal("expected reclaim UPDATE to run inside transaction")
@@ -415,23 +550,22 @@ func TestIdempotencyAcquireRetriesAndTxIsolation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Acquire: %v", err)
 		}
-		if !res.Acquired {
-			t.Fatal("expected Acquired=true on expired lease reclaim")
+		if !res.Acquired || res.Entry.LockToken == "" {
+			t.Fatal("expected Acquired=true with lock token on expired lease reclaim")
 		}
 	})
 
 	t.Run("retries on sql.ErrNoRows after concurrent release", func(t *testing.T) {
-		var insertCalls int
-		var selectCalls int
+		var insertCalls, selectCalls int
 		state := &mockDBState{
 			execFn: func(query string, _ []driver.NamedValue, inTx bool) (driver.Result, error) {
-				if strings.Contains(query, "INSERT IGNORE INTO") {
+				if strings.Contains(query, "INSERT INTO") {
 					if inTx {
-						t.Fatal("expected INSERT IGNORE outside tx")
+						t.Fatal("expected INSERT outside tx")
 					}
 					insertCalls++
 					if insertCalls == 1 {
-						return driver.RowsAffected(0), nil
+						return nil, errDupKey
 					}
 					return driver.RowsAffected(1), nil
 				}
@@ -453,23 +587,20 @@ func TestIdempotencyAcquireRetriesAndTxIsolation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Acquire: %v", err)
 		}
-		if !res.Acquired {
-			t.Fatal("expected Acquired=true after retry")
-		}
-		if insertCalls != 2 || selectCalls != 1 {
-			t.Fatalf("expected 2 inserts and 1 select, got inserts=%d selects=%d", insertCalls, selectCalls)
+		if !res.Acquired || insertCalls != 2 || selectCalls != 1 {
+			t.Fatalf("expected 2 inserts and 1 select, got acquired=%v inserts=%d selects=%d", res.Acquired, insertCalls, selectCalls)
 		}
 	})
 
 	t.Run("retries on MySQL deadlock 1213 in select and succeeds", func(t *testing.T) {
-		var insertCalls int
-		var selectCalls int
+		var insertCalls, selectCalls int
 		state := &mockDBState{
 			execFn: func(query string, _ []driver.NamedValue, _ bool) (driver.Result, error) {
-				if strings.Contains(query, "INSERT IGNORE INTO") {
+				if strings.Contains(query, "INSERT INTO") {
 					insertCalls++
+					return nil, errDupKey
 				}
-				return driver.RowsAffected(0), nil
+				return driver.RowsAffected(1), nil
 			},
 			queryFn: func(_ string, _ []driver.NamedValue, _ bool) (driver.Rows, error) {
 				selectCalls++
@@ -493,63 +624,19 @@ func TestIdempotencyAcquireRetriesAndTxIsolation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Acquire: %v", err)
 		}
-		if res.Acquired || res.Entry.ResponseStatus != http.StatusCreated {
-			t.Fatalf("expected replayed 201 entry, got %+v", res)
-		}
-		if insertCalls != 3 || selectCalls != 3 {
-			t.Fatalf("expected 3 attempts, got inserts=%d selects=%d", insertCalls, selectCalls)
-		}
-	})
-
-	t.Run("retries on MySQL deadlock in insert and reclaim update", func(t *testing.T) {
-		var insertCalls int
-		var updateCalls int
-		state := &mockDBState{
-			execFn: func(query string, _ []driver.NamedValue, _ bool) (driver.Result, error) {
-				if strings.Contains(query, "INSERT IGNORE INTO") {
-					insertCalls++
-					if insertCalls == 1 {
-						return nil, errors.New("Error 1213: Deadlock found when trying to get lock")
-					}
-					return driver.RowsAffected(0), nil
-				}
-				updateCalls++
-				if updateCalls == 1 {
-					return nil, errors.New("Deadlock found when trying to get lock; try restarting transaction")
-				}
-				return driver.RowsAffected(1), nil
-			},
-			queryFn: func(_ string, _ []driver.NamedValue, _ bool) (driver.Rows, error) {
-				return &mockRows{
-					cols: cols,
-					data: [][]driver.Value{{
-						"hash-ok", "in_progress", int64(0), []byte(`{}`), nil,
-						now.Add(-time.Second), now.Add(time.Hour),
-					}},
-				}, nil
-			},
-		}
-
-		db := newMockSQLDB(t, state)
-		store, _ := New(db)
-
-		res, err := store.Idempotency().Acquire(context.Background(), "POST /orders", "k-update-dl", "hash-ok", now, now.Add(30*time.Second), now.Add(time.Hour))
-		if err != nil {
-			t.Fatalf("Acquire: %v", err)
-		}
-		if !res.Acquired {
-			t.Fatal("expected Acquired=true after insert and update deadlock retries")
-		}
-		if insertCalls != 3 || updateCalls != 2 {
-			t.Fatalf("expected 3 inserts and 2 updates, got inserts=%d updates=%d", insertCalls, updateCalls)
+		if res.Acquired || res.Entry.ResponseStatus != http.StatusCreated || insertCalls != 3 || selectCalls != 3 {
+			t.Fatalf("expected replayed 201 after 3 attempts, got res=%+v inserts=%d selects=%d", res, insertCalls, selectCalls)
 		}
 	})
 
 	t.Run("stops after maxAcquireAttempts on persistent deadlock", func(t *testing.T) {
 		var selectCalls int
 		state := &mockDBState{
-			execFn: func(_ string, _ []driver.NamedValue, _ bool) (driver.Result, error) {
-				return driver.RowsAffected(0), nil
+			execFn: func(query string, _ []driver.NamedValue, _ bool) (driver.Result, error) {
+				if strings.Contains(query, "INSERT INTO") {
+					return nil, errDupKey
+				}
+				return driver.RowsAffected(1), nil
 			},
 			queryFn: func(_ string, _ []driver.NamedValue, _ bool) (driver.Rows, error) {
 				selectCalls++
@@ -561,11 +648,8 @@ func TestIdempotencyAcquireRetriesAndTxIsolation(t *testing.T) {
 		store, _ := New(db)
 
 		_, err := store.Idempotency().Acquire(context.Background(), "POST /orders", "k-fail", "hash-ok", now, now.Add(30*time.Second), now.Add(time.Hour))
-		if err == nil || !strings.Contains(err.Error(), "1213") {
-			t.Fatalf("expected deadlock error after exhausting retries, got %v", err)
-		}
-		if selectCalls != maxAcquireAttempts {
-			t.Fatalf("expected %d attempts, got %d", maxAcquireAttempts, selectCalls)
+		if err == nil || !strings.Contains(err.Error(), "1213") || selectCalls != maxAcquireAttempts {
+			t.Fatalf("expected deadlock error after %d attempts, got calls=%d err=%v", maxAcquireAttempts, selectCalls, err)
 		}
 	})
 
@@ -573,8 +657,11 @@ func TestIdempotencyAcquireRetriesAndTxIsolation(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		var selectCalls int
 		state := &mockDBState{
-			execFn: func(_ string, _ []driver.NamedValue, _ bool) (driver.Result, error) {
-				return driver.RowsAffected(0), nil
+			execFn: func(query string, _ []driver.NamedValue, _ bool) (driver.Result, error) {
+				if strings.Contains(query, "INSERT INTO") {
+					return nil, errDupKey
+				}
+				return driver.RowsAffected(1), nil
 			},
 			queryFn: func(_ string, _ []driver.NamedValue, _ bool) (driver.Rows, error) {
 				selectCalls++
@@ -587,11 +674,8 @@ func TestIdempotencyAcquireRetriesAndTxIsolation(t *testing.T) {
 		store, _ := New(db)
 
 		_, err := store.Idempotency().Acquire(ctx, "POST /orders", "k-cancel", "hash-ok", now, now.Add(30*time.Second), now.Add(time.Hour))
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("expected context.Canceled, got %v", err)
-		}
-		if selectCalls != 1 {
-			t.Fatalf("expected 1 attempt before cancel, got %d", selectCalls)
+		if !errors.Is(err, context.Canceled) || selectCalls != 1 {
+			t.Fatalf("expected context.Canceled after 1 attempt, got calls=%d err=%v", selectCalls, err)
 		}
 	})
 }

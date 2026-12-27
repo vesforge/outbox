@@ -44,7 +44,11 @@ func TestPublishDefaultAndPrefix(t *testing.T) {
 		Topic:        "shipment.created",
 		AggregateKey: "shp-999",
 		Payload:      []byte(`{"id":"shp-999"}`),
-		Headers:      map[string]string{"traceparent": "00-abc-123-01"},
+		Headers: map[string]string{
+			"traceparent": "00-abc-123-01",
+			"tracestate":  "vendor=1",
+			"nats-msg-id": "spoofed-id",
+		},
 	}
 	if err := pub.Publish(context.Background(), rec); err != nil {
 		t.Fatalf("Publish: %v", err)
@@ -63,14 +67,56 @@ func TestPublishDefaultAndPrefix(t *testing.T) {
 	if msg.Header.Get(natsgo.MsgIdHdr) != "msg-123" {
 		t.Fatalf("expected Nats-Msg-Id=msg-123, got %q", msg.Header.Get(natsgo.MsgIdHdr))
 	}
-	if msg.Header.Get("traceparent") != "00-abc-123-01" {
-		t.Fatalf("expected traceparent header, got %q", msg.Header.Get("traceparent"))
+	if _, exists := msg.Header["nats-msg-id"]; exists {
+		t.Fatalf("expected lowercase spoofed nats-msg-id header to be stripped, got %+v", msg.Header)
+	}
+	// Verify exact header key casing is preserved.
+	if vals, ok := msg.Header["traceparent"]; !ok || len(vals) != 1 || vals[0] != "00-abc-123-01" {
+		t.Fatalf("expected exact-case traceparent header, got %+v", msg.Header)
+	}
+	if vals, ok := msg.Header["tracestate"]; !ok || len(vals) != 1 || vals[0] != "vendor=1" {
+		t.Fatalf("expected exact-case tracestate header, got %+v", msg.Header)
+	}
+	if _, canonicalized := msg.Header["Traceparent"]; canonicalized {
+		t.Fatalf("expected header key NOT to be canonicalized to Traceparent, got %+v", msg.Header)
 	}
 	if msg.Header.Get(HeaderOutboxTopic) != "shipment.created" {
 		t.Fatalf("expected %s header, got %q", HeaderOutboxTopic, msg.Header.Get(HeaderOutboxTopic))
 	}
 	if msg.Header.Get(HeaderOutboxAggregateKey) != "shp-999" {
 		t.Fatalf("expected %s header, got %q", HeaderOutboxAggregateKey, msg.Header.Get(HeaderOutboxAggregateKey))
+	}
+}
+
+func TestPublishEmptyIDRejected(t *testing.T) {
+	js := &fakeJetStream{}
+	pub, err := New(js)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := pub.Publish(context.Background(), core.Record{Topic: "t", ID: ""}); !errors.Is(err, ErrEmptyMessageID) {
+		t.Fatalf("expected ErrEmptyMessageID, got %v", err)
+	}
+	if err := pub.Publish(context.Background(), core.Record{Topic: "t", ID: "   "}); !errors.Is(err, ErrEmptyMessageID) {
+		t.Fatalf("expected ErrEmptyMessageID for whitespace ID, got %v", err)
+	}
+}
+
+func TestPublishOptsCannotOverrideMsgID(t *testing.T) {
+	js := &fakeJetStream{}
+	pub, err := New(js, WithPublishOpts(jetstream.WithMsgID("override-attempt")))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	rec := core.Record{ID: "real-id", Topic: "order.created"}
+	if err := pub.Publish(context.Background(), rec); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	if len(js.lastOpts) != 2 {
+		t.Fatalf("expected 2 publish opts (caller opt + enforced WithMsgID), got %d", len(js.lastOpts))
+	}
+	if js.lastMsg.Header.Get(natsgo.MsgIdHdr) != "real-id" {
+		t.Fatalf("expected Nats-Msg-Id=real-id, got %q", js.lastMsg.Header.Get(natsgo.MsgIdHdr))
 	}
 }
 

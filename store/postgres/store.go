@@ -1,3 +1,5 @@
+// Package postgres implements core.OutboxStore, core.InboxStore, and
+// core.IdempotencyStore for PostgreSQL using database/sql.
 package postgres
 
 import (
@@ -27,6 +29,7 @@ func WithSchema(schema string) Option {
 
 // WithTablePrefix prepends a prefix to all table and index names.
 // A trailing underscore is added automatically when omitted.
+// Maximum prefix length is 20 bytes so index names stay within PostgreSQL's 63-byte limit.
 func WithTablePrefix(prefix string) Option {
 	return func(s *Store) {
 		s.tablePrefix = prefix
@@ -74,7 +77,7 @@ func New(db *sql.DB, opts ...Option) (*Store, error) {
 	if err := core.ValidateSQLIdentifier(s.schema); err != nil {
 		return nil, err
 	}
-	if err := core.ValidateSQLIdentifier(s.tablePrefix); err != nil {
+	if err := core.ValidateTablePrefix(s.tablePrefix); err != nil {
 		return nil, err
 	}
 	return s, nil
@@ -95,10 +98,11 @@ func (s *Store) Idempotency() *IdempotencyStore {
 	return &IdempotencyStore{store: s}
 }
 
-// Migrate executes the embedded PostgreSQL schema migrations.
+// Migrate executes the embedded PostgreSQL schema migrations statement-by-statement.
 func (s *Store) Migrate(ctx context.Context) error {
 	if s.schema != "" {
-		if _, err := s.db.ExecContext(ctx, fmt.Sprintf("CREATE SCHEMA IF NOT EXISTS %s", s.schema)); err != nil {
+		quotedSchema := quoteIdent(s.schema)
+		if _, err := s.db.ExecContext(ctx, fmt.Sprintf("CREATE SCHEMA IF NOT EXISTS %s", quotedSchema)); err != nil {
 			return fmt.Errorf("postgres: create schema %s: %w", s.schema, err)
 		}
 	}
@@ -115,9 +119,11 @@ func (s *Store) Migrate(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("postgres: read migration %s: %w", entry.Name(), err)
 		}
-		stmt := s.rewriteSQL(string(raw))
-		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
-			return fmt.Errorf("postgres: apply migration %s: %w", entry.Name(), err)
+		sqlText := s.rewriteSQL(string(raw))
+		for _, stmt := range splitSQLStatements(sqlText) {
+			if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+				return fmt.Errorf("postgres: apply migration %s: %w", entry.Name(), err)
+			}
 		}
 	}
 	return nil
@@ -143,19 +149,22 @@ func (s *Store) normalizedPrefix() string {
 }
 
 func (s *Store) tableName(base string) string {
-	name := s.normalizedPrefix() + base
+	name := quoteIdent(s.normalizedPrefix() + base)
 	if s.schema != "" {
-		return s.schema + "." + name
+		return quoteIdent(s.schema) + "." + name
 	}
 	return name
 }
 
-func (s *Store) rewriteSQL(sqlText string) string {
-	prefix := s.normalizedPrefix()
-	if s.schema == "" && prefix == "" {
-		return sqlText
-	}
+func (s *Store) indexName(base string) string {
+	return quoteIdent(s.normalizedPrefix() + base)
+}
 
+func quoteIdent(ident string) string {
+	return `"` + strings.ReplaceAll(ident, `"`, `""`) + `"`
+}
+
+func (s *Store) rewriteSQL(sqlText string) string {
 	replacer := strings.NewReplacer(
 		"ON outbox_messages ", "ON "+s.tableName("outbox_messages")+" ",
 		"ON inbox_messages ", "ON "+s.tableName("inbox_messages")+" ",
@@ -163,9 +172,180 @@ func (s *Store) rewriteSQL(sqlText string) string {
 		"EXISTS outbox_messages ", "EXISTS "+s.tableName("outbox_messages")+" ",
 		"EXISTS inbox_messages ", "EXISTS "+s.tableName("inbox_messages")+" ",
 		"EXISTS idempotency_keys ", "EXISTS "+s.tableName("idempotency_keys")+" ",
-		"idx_outbox_messages_", prefix+"idx_outbox_messages_",
-		"idx_inbox_messages_", prefix+"idx_inbox_messages_",
-		"idx_idempotency_keys_", prefix+"idx_idempotency_keys_",
+		"idx_outbox_messages_poll", s.indexName("idx_outbox_messages_poll"),
+		"idx_outbox_messages_lease", s.indexName("idx_outbox_messages_lease"),
+		"idx_outbox_messages_published_at", s.indexName("idx_outbox_messages_published_at"),
+		"idx_inbox_messages_expires_at", s.indexName("idx_inbox_messages_expires_at"),
+		"idx_idempotency_keys_expires_at", s.indexName("idx_idempotency_keys_expires_at"),
 	)
 	return replacer.Replace(sqlText)
+}
+
+// splitSQLStatements splits PostgreSQL SQL on top-level semicolons, ignoring
+// semicolons inside single/double-quoted literals, dollar-quoted blocks,
+// line comments (--), and block comments (/* ... */).
+func splitSQLStatements(sqlText string) []string {
+	var stmts []string
+	var buf strings.Builder
+	n := len(sqlText)
+
+	for i := 0; i < n; {
+		ch := sqlText[i]
+
+		// Line comment: -- ...\n
+		if ch == '-' && i+1 < n && sqlText[i+1] == '-' {
+			start := i
+			i += 2
+			for i < n && sqlText[i] != '\n' {
+				i++
+			}
+			buf.WriteString(sqlText[start:i])
+			continue
+		}
+
+		// Block comment: /* ... */ (Postgres supports nesting)
+		if ch == '/' && i+1 < n && sqlText[i+1] == '*' {
+			start := i
+			depth := 1
+			i += 2
+			for i < n && depth > 0 {
+				if sqlText[i] == '/' && i+1 < n && sqlText[i+1] == '*' {
+					depth++
+					i += 2
+				} else if sqlText[i] == '*' && i+1 < n && sqlText[i+1] == '/' {
+					depth--
+					i += 2
+				} else {
+					i++
+				}
+			}
+			buf.WriteString(sqlText[start:i])
+			continue
+		}
+
+		// Single-quoted string literal ('...' with '' escape)
+		if ch == '\'' {
+			start := i
+			i++
+			for i < n {
+				if sqlText[i] == '\'' {
+					i++
+					if i < n && sqlText[i] == '\'' {
+						i++
+						continue
+					}
+					break
+				}
+				i++
+			}
+			buf.WriteString(sqlText[start:i])
+			continue
+		}
+
+		// Double-quoted identifier ("..." with "" escape)
+		if ch == '"' {
+			start := i
+			i++
+			for i < n {
+				if sqlText[i] == '"' {
+					i++
+					if i < n && sqlText[i] == '"' {
+						i++
+						continue
+					}
+					break
+				}
+				i++
+			}
+			buf.WriteString(sqlText[start:i])
+			continue
+		}
+
+		// Dollar-quoted string: $$...$$ or $tag$...$tag$
+		if ch == '$' {
+			if tag, ok := matchDollarTag(sqlText[i:]); ok {
+				endIdx := strings.Index(sqlText[i+len(tag):], tag)
+				if endIdx >= 0 {
+					end := i + len(tag) + endIdx + len(tag)
+					buf.WriteString(sqlText[i:end])
+					i = end
+					continue
+				}
+			}
+		}
+
+		if ch == ';' {
+			if stmt := strings.TrimSpace(buf.String()); hasSQLToken(stmt) {
+				stmts = append(stmts, stmt)
+			}
+			buf.Reset()
+			i++
+			continue
+		}
+
+		buf.WriteByte(ch)
+		i++
+	}
+
+	if stmt := strings.TrimSpace(buf.String()); hasSQLToken(stmt) {
+		stmts = append(stmts, stmt)
+	}
+	return stmts
+}
+
+func matchDollarTag(s string) (string, bool) {
+	if len(s) < 2 || s[0] != '$' {
+		return "", false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if c == '$' {
+			return s[:i+1], true
+		}
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 1 && !isLetter {
+			return "", false
+		}
+		if !isLetter && !isDigit {
+			return "", false
+		}
+	}
+	return "", false
+}
+
+func hasSQLToken(s string) bool {
+	n := len(s)
+	for i := 0; i < n; {
+		ch := s[i]
+		if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+			i++
+			continue
+		}
+		if ch == '-' && i+1 < n && s[i+1] == '-' {
+			i += 2
+			for i < n && s[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if ch == '/' && i+1 < n && s[i+1] == '*' {
+			depth := 1
+			i += 2
+			for i < n && depth > 0 {
+				if s[i] == '/' && i+1 < n && s[i+1] == '*' {
+					depth++
+					i += 2
+				} else if s[i] == '*' && i+1 < n && s[i+1] == '/' {
+					depth--
+					i += 2
+				} else {
+					i++
+				}
+			}
+			continue
+		}
+		return true
+	}
+	return false
 }

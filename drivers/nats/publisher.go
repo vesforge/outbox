@@ -1,9 +1,12 @@
+// Package nats provides a NATS JetStream core.Publisher implementation.
 package nats
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"net/textproto"
+	"strings"
 
 	natsgo "github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
@@ -18,8 +21,12 @@ const (
 	HeaderOutboxAggregateKey = "X-Outbox-Aggregate-Key"
 )
 
-// ErrNilJetStream is returned when New receives a nil JetStreamPublisher.
-var ErrNilJetStream = errors.New("nats: jetstream publisher is required")
+var (
+	// ErrNilJetStream is returned when New receives a nil JetStreamPublisher.
+	ErrNilJetStream = errors.New("nats: jetstream publisher is required")
+	// ErrEmptyMessageID is returned when Publish receives a record with an empty ID.
+	ErrEmptyMessageID = errors.New("nats: message id is required")
+)
 
 // JetStreamPublisher abstracts jetstream.JetStream's PublishMsg method.
 type JetStreamPublisher interface {
@@ -46,6 +53,7 @@ func WithSubjectFunc(fn func(core.Record) string) Option {
 }
 
 // WithPublishOpts supplies default jetstream.PublishOpt values on every publish.
+// Note: jetstream.WithMsgID is always forced to rec.ID so deduplication cannot be overridden.
 func WithPublishOpts(opts ...jetstream.PublishOpt) Option {
 	return func(p *Publisher) {
 		p.pubOpts = append(p.pubOpts, opts...)
@@ -55,7 +63,7 @@ func WithPublishOpts(opts ...jetstream.PublishOpt) Option {
 var _ core.Publisher = (*Publisher)(nil)
 
 // Publisher delivers outbox records to NATS JetStream with Nats-Msg-Id
-// deduplication and full header propagation.
+// deduplication and exact-case header propagation.
 type Publisher struct {
 	js            JetStreamPublisher
 	subjectPrefix string
@@ -80,19 +88,32 @@ func New(js JetStreamPublisher, opts ...Option) (*Publisher, error) {
 // Publish sends rec to NATS JetStream, setting Nats-Msg-Id to rec.ID so retries
 // are deduplicated server-side by JetStream within its duplicate window.
 func (p *Publisher) Publish(ctx context.Context, rec core.Record) error {
+	if strings.TrimSpace(rec.ID) == "" {
+		return ErrEmptyMessageID
+	}
+
 	subject := p.subjectPrefix + rec.Topic
 	if p.subjectFunc != nil {
 		subject = p.subjectFunc(rec)
 	}
 
+	canonMsgID := textproto.CanonicalMIMEHeaderKey(natsgo.MsgIdHdr)
+	canonTopic := textproto.CanonicalMIMEHeaderKey(HeaderOutboxTopic)
+	canonAgg := textproto.CanonicalMIMEHeaderKey(HeaderOutboxAggregateKey)
+
 	headers := make(natsgo.Header, len(rec.Headers)+3)
 	for k, v := range rec.Headers {
-		headers.Set(k, v)
+		ck := textproto.CanonicalMIMEHeaderKey(k)
+		if ck == canonMsgID || ck == canonTopic || (rec.AggregateKey != "" && ck == canonAgg) {
+			continue
+		}
+		// Preserve exact header key casing (e.g., traceparent stays traceparent).
+		headers[k] = []string{v}
 	}
-	headers.Set(natsgo.MsgIdHdr, rec.ID)
-	headers.Set(HeaderOutboxTopic, rec.Topic)
+	headers[natsgo.MsgIdHdr] = []string{rec.ID}
+	headers[HeaderOutboxTopic] = []string{rec.Topic}
 	if rec.AggregateKey != "" {
-		headers.Set(HeaderOutboxAggregateKey, rec.AggregateKey)
+		headers[HeaderOutboxAggregateKey] = []string{rec.AggregateKey}
 	}
 
 	msg := &natsgo.Msg{
@@ -101,7 +122,12 @@ func (p *Publisher) Publish(ctx context.Context, rec core.Record) error {
 		Data:    rec.Payload,
 	}
 
-	if _, err := p.js.PublishMsg(ctx, msg, p.pubOpts...); err != nil {
+	// Append WithMsgID(rec.ID) last so WithPublishOpts cannot override deduplication.
+	opts := make([]jetstream.PublishOpt, 0, len(p.pubOpts)+1)
+	opts = append(opts, p.pubOpts...)
+	opts = append(opts, jetstream.WithMsgID(rec.ID))
+
+	if _, err := p.js.PublishMsg(ctx, msg, opts...); err != nil {
 		return fmt.Errorf("nats: publish subject %q id %q: %w", subject, rec.ID, err)
 	}
 	return nil

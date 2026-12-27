@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/vesforge/outbox/core"
@@ -22,6 +24,11 @@ func (o *OutboxStore) Insert(ctx context.Context, rec core.Record) error {
 	headersJSON, err := marshalHeaders(rec.Headers)
 	if err != nil {
 		return fmt.Errorf("postgres: marshal headers: %w", err)
+	}
+
+	payload := rec.Payload
+	if payload == nil {
+		payload = []byte{}
 	}
 
 	var lockedUntil any
@@ -45,7 +52,7 @@ func (o *OutboxStore) Insert(ctx context.Context, rec core.Record) error {
 		rec.ID,
 		rec.Topic,
 		rec.AggregateKey,
-		rec.Payload,
+		payload,
 		headersJSON,
 		string(rec.Status),
 		rec.Attempts,
@@ -64,6 +71,7 @@ func (o *OutboxStore) Insert(ctx context.Context, rec core.Record) error {
 }
 
 // ClaimBatch atomically claims up to limit ready records using FOR UPDATE SKIP LOCKED.
+// It prioritizes ready pending rows first, then reclaims expired processing leases.
 func (o *OutboxStore) ClaimBatch(ctx context.Context, workerID string, limit int, leaseDuration time.Duration, now time.Time) ([]core.Record, error) {
 	if limit <= 0 {
 		return nil, nil
@@ -73,12 +81,17 @@ func (o *OutboxStore) ClaimBatch(ctx context.Context, workerID string, limit int
 	leaseEnd := nowUTC.Add(leaseDuration)
 	table := o.store.tableName("outbox_messages")
 
-	query := fmt.Sprintf(`
+	tx, err := o.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("postgres: begin claim tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	pendingQuery := fmt.Sprintf(`
 		WITH next_batch AS (
 			SELECT id
 			FROM %s
-			WHERE (status = 'pending' AND available_at <= $1)
-			   OR (status = 'processing' AND locked_until <= $1)
+			WHERE status = 'pending' AND available_at <= $1
 			ORDER BY available_at ASC, id ASC
 			LIMIT $2
 			FOR UPDATE SKIP LOCKED
@@ -95,11 +108,69 @@ func (o *OutboxStore) ClaimBatch(ctx context.Context, workerID string, limit int
 		          m.locked_until, m.locked_by, m.last_error, m.created_at, m.published_at
 	`, table, table)
 
-	rows, err := o.store.db.QueryContext(ctx, query, nowUTC, limit, workerID, leaseEnd)
+	records, err := claimWithQuery(ctx, tx, pendingQuery, nowUTC, limit, workerID, leaseEnd)
+	if err != nil {
+		return nil, err
+	}
+
+	if remaining := limit - len(records); remaining > 0 {
+		args := []any{nowUTC, remaining, workerID, leaseEnd}
+		excludeClause := ""
+		if len(records) > 0 {
+			placeholders := make([]string, len(records))
+			for i, rec := range records {
+				placeholders[i] = fmt.Sprintf("$%d", len(args)+1)
+				args = append(args, rec.ID)
+			}
+			excludeClause = "AND id NOT IN (" + strings.Join(placeholders, ", ") + ")"
+		}
+		leaseQuery := fmt.Sprintf(`
+			WITH next_batch AS (
+				SELECT id
+				FROM %s
+				WHERE status = 'processing' AND locked_until <= $1 %s
+				ORDER BY locked_until ASC, id ASC
+				LIMIT $2
+				FOR UPDATE SKIP LOCKED
+			)
+			UPDATE %s AS m
+			SET status = 'processing',
+			    attempts = m.attempts + 1,
+			    locked_by = $3,
+			    locked_until = $4
+			FROM next_batch
+			WHERE m.id = next_batch.id
+			RETURNING m.id, m.topic, m.aggregate_key, m.payload, m.headers,
+			          m.status, m.attempts, m.max_attempts, m.available_at,
+			          m.locked_until, m.locked_by, m.last_error, m.created_at, m.published_at
+		`, table, excludeClause, table)
+
+		reclaimed, err := claimWithQuery(ctx, tx, leaseQuery, args...)
+		if err != nil {
+			return nil, err
+		}
+		records = append(records, reclaimed...)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("postgres: commit claim tx: %w", err)
+	}
+
+	sort.Slice(records, func(i, j int) bool {
+		if !records[i].AvailableAt.Equal(records[j].AvailableAt) {
+			return records[i].AvailableAt.Before(records[j].AvailableAt)
+		}
+		return records[i].ID < records[j].ID
+	})
+	return records, nil
+}
+
+func claimWithQuery(ctx context.Context, tx *sql.Tx, query string, args ...any) ([]core.Record, error) {
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("postgres: claim batch: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	var records []core.Record
 	for rows.Next() {
@@ -117,6 +188,9 @@ func (o *OutboxStore) ClaimBatch(ctx context.Context, workerID string, limit int
 
 // MarkPublished transitions a leased record to StatusPublished.
 func (o *OutboxStore) MarkPublished(ctx context.Context, id, workerID string, publishedAt time.Time) error {
+	if workerID == "" {
+		return core.ErrEmptyWorkerID
+	}
 	query := fmt.Sprintf(`
 		UPDATE %s
 		SET status = 'published',
@@ -124,7 +198,7 @@ func (o *OutboxStore) MarkPublished(ctx context.Context, id, workerID string, pu
 		    locked_until = NULL,
 		    last_error = '',
 		    published_at = $1
-		WHERE id = $2 AND locked_by = $3
+		WHERE id = $2 AND status = 'processing' AND locked_by = $3
 	`, o.store.tableName("outbox_messages"))
 
 	if _, err := o.store.db.ExecContext(ctx, query, publishedAt.UTC(), id, workerID); err != nil {
@@ -135,6 +209,9 @@ func (o *OutboxStore) MarkPublished(ctx context.Context, id, workerID string, pu
 
 // MarkFailed records a delivery error and either schedules a retry or transitions the record to StatusDead.
 func (o *OutboxStore) MarkFailed(ctx context.Context, id, workerID, errMsg string, nextAvailableAt time.Time, dead bool) error {
+	if workerID == "" {
+		return core.ErrEmptyWorkerID
+	}
 	table := o.store.tableName("outbox_messages")
 	if dead {
 		query := fmt.Sprintf(`
@@ -143,7 +220,7 @@ func (o *OutboxStore) MarkFailed(ctx context.Context, id, workerID, errMsg strin
 			    locked_by = '',
 			    locked_until = NULL,
 			    last_error = $1
-			WHERE id = $2 AND locked_by = $3
+			WHERE id = $2 AND status = 'processing' AND locked_by = $3
 		`, table)
 		if _, err := o.store.db.ExecContext(ctx, query, errMsg, id, workerID); err != nil {
 			return fmt.Errorf("postgres: mark dead: %w", err)
@@ -158,7 +235,7 @@ func (o *OutboxStore) MarkFailed(ctx context.Context, id, workerID, errMsg strin
 		    locked_until = NULL,
 		    last_error = $1,
 		    available_at = $2
-		WHERE id = $3 AND locked_by = $4
+		WHERE id = $3 AND status = 'processing' AND locked_by = $4
 	`, table)
 	if _, err := o.store.db.ExecContext(ctx, query, errMsg, nextAvailableAt.UTC(), id, workerID); err != nil {
 		return fmt.Errorf("postgres: mark failed for retry: %w", err)
@@ -166,10 +243,10 @@ func (o *OutboxStore) MarkFailed(ctx context.Context, id, workerID, errMsg strin
 	return nil
 }
 
-// Prune deletes up to limit published records older than publishedBefore.
-func (o *OutboxStore) Prune(ctx context.Context, publishedBefore time.Time, limit int) (int64, error) {
+// PruneOutbox deletes up to limit published records older than publishedBefore.
+func (o *OutboxStore) PruneOutbox(ctx context.Context, publishedBefore time.Time, limit int) (int64, error) {
 	if limit <= 0 {
-		limit = 1000
+		limit = core.DefaultPruneLimit
 	}
 	table := o.store.tableName("outbox_messages")
 	query := fmt.Sprintf(`

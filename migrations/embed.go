@@ -1,3 +1,4 @@
+// Package migrations embeds SQL schema migrations for PostgreSQL and MySQL.
 package migrations
 
 import "embed"

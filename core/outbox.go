@@ -7,8 +7,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"math"
+	randv2 "math/rand/v2"
+	"sync"
 	"time"
 )
 
@@ -19,6 +22,8 @@ const (
 	defaultLeaseDuration = 30 * time.Second
 	defaultBaseBackoff   = 2 * time.Second
 	defaultMaxBackoff    = 5 * time.Minute
+	defaultJitter        = 0.2
+	defaultMarkTimeout   = 5 * time.Second
 )
 
 // OutboxOption configures an Outbox producer.
@@ -47,6 +52,7 @@ type Outbox struct {
 	store              OutboxStore
 	clock              Clock
 	defaultMaxAttempts int
+	idGen              monotonicIDGen
 }
 
 // NewOutbox constructs an Outbox producer.
@@ -77,7 +83,7 @@ func (o *Outbox) Publish(ctx context.Context, msg Message) (string, error) {
 	id := msg.ID
 	if id == "" {
 		var err error
-		id, err = generateMonotonicID(now)
+		id, err = o.idGen.next(now)
 		if err != nil {
 			return "", fmt.Errorf("outbox: generate id: %w", err)
 		}
@@ -93,11 +99,16 @@ func (o *Outbox) Publish(ctx context.Context, msg Message) (string, error) {
 		availableAt = now
 	}
 
+	payload := cloneBytes(msg.Payload)
+	if payload == nil {
+		payload = []byte{}
+	}
+
 	rec := Record{
 		ID:           id,
 		Topic:        msg.Topic,
 		AggregateKey: msg.AggregateKey,
-		Payload:      cloneBytes(msg.Payload),
+		Payload:      payload,
 		Headers:      cloneHeaders(msg.Headers),
 		Status:       StatusPending,
 		Attempts:     0,
@@ -152,13 +163,13 @@ func WithLeaseDuration(d time.Duration) RelayerOption {
 }
 
 // WithBackoff configures exponential backoff for failed deliveries.
-func WithBackoff(base, max time.Duration) RelayerOption {
+func WithBackoff(base, maxDelay time.Duration) RelayerOption {
 	return func(r *Relayer) {
 		if base > 0 {
 			r.baseBackoff = base
 		}
-		if max > 0 {
-			r.maxBackoff = max
+		if maxDelay > 0 {
+			r.maxBackoff = maxDelay
 		}
 	}
 }
@@ -169,6 +180,34 @@ func WithRelayerClock(c Clock) RelayerOption {
 		if c != nil {
 			r.clock = c
 		}
+	}
+}
+
+// WithErrorHandler installs a callback invoked for poll/mark errors during Run.
+func WithErrorHandler(fn func(error)) RelayerOption {
+	return func(r *Relayer) {
+		r.errorHandler = fn
+	}
+}
+
+// WithLogger configures structured logging for relayer errors when no custom error handler is set.
+func WithLogger(logger *slog.Logger) RelayerOption {
+	return func(r *Relayer) {
+		r.logger = logger
+	}
+}
+
+// WithJitter sets the symmetric backoff jitter fraction in [0, 1].
+// A value of 0 disables jitter; the default is 0.2 (+/-20%).
+func WithJitter(fraction float64) RelayerOption {
+	return func(r *Relayer) {
+		if fraction < 0 {
+			fraction = 0
+		}
+		if fraction > 1 {
+			fraction = 1
+		}
+		r.jitter = fraction
 	}
 }
 
@@ -183,6 +222,9 @@ type Relayer struct {
 	leaseDuration time.Duration
 	baseBackoff   time.Duration
 	maxBackoff    time.Duration
+	jitter        float64
+	errorHandler  func(error)
+	logger        *slog.Logger
 }
 
 // NewRelayer constructs a Relayer worker.
@@ -194,26 +236,29 @@ func NewRelayer(store OutboxStore, pub Publisher, opts ...RelayerOption) (*Relay
 		return nil, ErrNilPublisher
 	}
 
-	workerID, err := generateMonotonicID(time.Now().UTC())
-	if err != nil {
-		workerID = "worker-default"
-	}
-
 	r := &Relayer{
 		store:         store,
 		publisher:     pub,
 		clock:         RealClock{},
-		workerID:      workerID,
 		batchSize:     defaultBatchSize,
 		pollInterval:  defaultPollInterval,
 		leaseDuration: defaultLeaseDuration,
 		baseBackoff:   defaultBaseBackoff,
 		maxBackoff:    defaultMaxBackoff,
+		jitter:        defaultJitter,
 	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(r)
 		}
+	}
+	if r.workerID == "" {
+		var idGen monotonicIDGen
+		workerID, err := idGen.next(r.clock.Now())
+		if err != nil {
+			workerID = "worker-default"
+		}
+		r.workerID = workerID
 	}
 	return r, nil
 }
@@ -227,71 +272,184 @@ func (r *Relayer) PollOnce(ctx context.Context) (int, error) {
 	}
 
 	var errs []error
+	processed := 0
 	for _, rec := range records {
-		if pubErr := r.publisher.Publish(ctx, rec); pubErr != nil {
-			dead := rec.Attempts >= rec.MaxAttempts
-			nextAt := r.clock.Now().Add(r.backoffDuration(rec.Attempts))
-			if markErr := r.store.MarkFailed(ctx, rec.ID, r.workerID, pubErr.Error(), nextAt, dead); markErr != nil {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
+		}
+		processed++
+
+		if rec.MaxAttempts > 0 && rec.Attempts > rec.MaxAttempts {
+			markCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultMarkTimeout)
+			markErr := r.store.MarkFailed(markCtx, rec.ID, r.workerID, "max attempts exceeded", r.clock.Now(), true)
+			cancel()
+			if markErr != nil {
 				errs = append(errs, markErr)
 			}
 			continue
 		}
 
-		if markErr := r.store.MarkPublished(ctx, rec.ID, r.workerID, r.clock.Now()); markErr != nil {
+		if pubErr := r.safePublish(ctx, rec); pubErr != nil {
+			// Leave the record leased for recovery instead of dead-lettering during shutdown.
+			if ctx.Err() != nil && (errors.Is(pubErr, context.Canceled) || errors.Is(pubErr, context.DeadlineExceeded)) {
+				errs = append(errs, pubErr)
+				break
+			}
+			dead := rec.MaxAttempts > 0 && rec.Attempts >= rec.MaxAttempts
+			nextAt := r.clock.Now().Add(r.backoffDuration(rec.Attempts))
+			markCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultMarkTimeout)
+			markErr := r.store.MarkFailed(markCtx, rec.ID, r.workerID, pubErr.Error(), nextAt, dead)
+			cancel()
+			if markErr != nil {
+				errs = append(errs, markErr)
+			}
+			continue
+		}
+
+		markCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultMarkTimeout)
+		markErr := r.store.MarkPublished(markCtx, rec.ID, r.workerID, r.clock.Now())
+		cancel()
+		if markErr != nil {
 			errs = append(errs, markErr)
 		}
 	}
 
-	return len(records), errors.Join(errs...)
+	return processed, errors.Join(errs...)
+}
+
+func (r *Relayer) safePublish(ctx context.Context, rec Record) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("outbox: publisher panic: %v", recovered)
+		}
+	}()
+	return r.publisher.Publish(ctx, rec)
+}
+
+func (r *Relayer) reportError(err error) {
+	if err == nil {
+		return
+	}
+	if r.errorHandler != nil {
+		r.errorHandler(err)
+		return
+	}
+	if r.logger != nil {
+		r.logger.Error("outbox relayer error", "worker_id", r.workerID, "err", err)
+	}
 }
 
 // Run polls continuously until ctx is cancelled.
 func (r *Relayer) Run(ctx context.Context) error {
-	ticker := time.NewTicker(r.pollInterval)
-	defer ticker.Stop()
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		processed, err := r.PollOnce(ctx)
-		if err != nil && ctx.Err() != nil {
-			return ctx.Err()
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			r.reportError(err)
 		}
 		if processed == r.batchSize && ctx.Err() == nil {
 			continue
 		}
 
+		if timer == nil {
+			timer = time.NewTimer(r.pollInterval)
+		} else {
+			timer.Stop()
+			timer.Reset(r.pollInterval)
+		}
+
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-ticker.C:
+		case <-timer.C:
 		}
 	}
 }
 
 func (r *Relayer) backoffDuration(attempts int) time.Duration {
+	var base time.Duration
 	if attempts <= 1 {
-		if r.baseBackoff > r.maxBackoff {
-			return r.maxBackoff
+		base = r.baseBackoff
+		if base > r.maxBackoff {
+			base = r.maxBackoff
 		}
-		return r.baseBackoff
+	} else {
+		exp := float64(attempts - 1)
+		scaled := float64(r.baseBackoff) * math.Pow(2, exp)
+		if scaled >= float64(r.maxBackoff) || math.IsInf(scaled, 1) || math.IsNaN(scaled) {
+			base = r.maxBackoff
+		} else {
+			base = time.Duration(scaled)
+		}
 	}
-	exp := float64(attempts - 1)
-	scaled := float64(r.baseBackoff) * math.Pow(2, exp)
-	if scaled >= float64(r.maxBackoff) || math.IsInf(scaled, 1) || math.IsNaN(scaled) {
+	if r.jitter <= 0 || base <= 0 {
+		return base
+	}
+	// Symmetric jitter in [1-jitter, 1+jitter], capped at maxBackoff.
+	factor := 1 + (randv2.Float64()*2-1)*r.jitter
+	jittered := time.Duration(float64(base) * factor)
+	if jittered > r.maxBackoff {
 		return r.maxBackoff
 	}
-	return time.Duration(scaled)
+	if jittered < 0 {
+		return 0
+	}
+	return jittered
 }
 
-// generateMonotonicID generates a 32-hex-char time-ordered identifier (UUIDv7-style layout).
-func generateMonotonicID(now time.Time) (string, error) {
+// monotonicIDGen generates 32-hex-char time-ordered identifiers (UUIDv7-style layout)
+// with a mutex-guarded 12-bit sub-millisecond counter so bursts within 1ms and backward
+// clock steps remain strictly monotonic per generator instance.
+type monotonicIDGen struct {
+	mu      sync.Mutex
+	lastMs  uint64
+	lastSeq uint16
+}
+
+func (g *monotonicIDGen) next(now time.Time) (string, error) {
+	var ms uint64
+	if milli := now.UnixMilli(); milli > 0 {
+		ms = uint64(milli)
+	}
+
+	g.mu.Lock()
+	if ms <= g.lastMs {
+		ms = g.lastMs
+		if g.lastSeq < 0x0fff {
+			g.lastSeq++
+		} else {
+			ms++
+			g.lastMs = ms
+			g.lastSeq = 0
+		}
+	} else {
+		g.lastMs = ms
+		g.lastSeq = 0
+	}
+	seq := g.lastSeq
+	g.mu.Unlock()
+
 	var raw [16]byte
-	ms := uint64(now.UnixMilli())
 	binary.BigEndian.PutUint32(raw[0:4], uint32(ms>>16))
 	binary.BigEndian.PutUint16(raw[4:6], uint16(ms))
-	if _, err := rand.Read(raw[6:]); err != nil {
+	if _, err := rand.Read(raw[8:]); err != nil {
 		return "", err
 	}
-	raw[6] = (raw[6] & 0x0f) | 0x70
+	raw[6] = 0x70 | byte((seq>>8)&0x0f)
+	raw[7] = byte(seq)
 	raw[8] = (raw[8] & 0x3f) | 0x80
 	return hex.EncodeToString(raw[:]), nil
 }

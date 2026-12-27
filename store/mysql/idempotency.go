@@ -17,7 +17,7 @@ const maxAcquireAttempts = 8
 
 var _ core.IdempotencyStore = (*IdempotencyStore)(nil)
 
-// IdempotencyStore implements core.IdempotencyStore for MySQL.
+// IdempotencyStore implements core.IdempotencyStore for MySQL 8.0+ / MariaDB 10.6+.
 type IdempotencyStore struct {
 	store *Store
 }
@@ -62,25 +62,23 @@ func (s *IdempotencyStore) Acquire(ctx context.Context, scope, key, requestHash 
 }
 
 func (s *IdempotencyStore) acquireAttempt(ctx context.Context, table, scope, key, requestHash string, nowUTC, lockedUTC, expiresUTC time.Time) (core.AcquireResult, error) {
+	lockToken, err := core.GenerateLockToken()
+	if err != nil {
+		return core.AcquireResult{}, fmt.Errorf("mysql: generate lock token: %w", err)
+	}
+
 	insertQuery := fmt.Sprintf(`
-		INSERT IGNORE INTO %s (
+		INSERT INTO %s (
 			scope, idempotency_key, request_hash, status,
 			response_status, response_headers, response_body,
-			locked_until, expires_at
-		) VALUES (?, ?, ?, 'in_progress', 0, '{}', NULL, ?, ?)
+			lock_token, locked_until, expires_at
+		) VALUES (?, ?, ?, 'in_progress', 0, '{}', NULL, ?, ?, ?)
 	`, table)
 
-	// Run INSERT IGNORE in autocommit mode so a duplicate key never acquires
-	// a transaction-scoped shared lock before SELECT ... FOR UPDATE.
-	res, err := s.store.db.ExecContext(ctx, insertQuery, scope, key, requestHash, lockedUTC, expiresUTC)
-	if err != nil {
-		return core.AcquireResult{}, fmt.Errorf("mysql: insert idempotency key: %w", err)
-	}
-	affected, err := res.RowsAffected()
-	if err != nil {
-		return core.AcquireResult{}, fmt.Errorf("mysql: idempotency rows affected: %w", err)
-	}
-	if affected > 0 {
+	// Run INSERT in autocommit mode so a duplicate key (Error 1062 / SQLSTATE 23000)
+	// never acquires a transaction-scoped shared lock before SELECT ... FOR UPDATE.
+	_, err = s.store.db.ExecContext(ctx, insertQuery, scope, key, requestHash, lockToken, lockedUTC, expiresUTC)
+	if err == nil {
 		return core.AcquireResult{
 			Acquired: true,
 			Entry: core.IdempotencyEntry{
@@ -88,10 +86,14 @@ func (s *IdempotencyStore) acquireAttempt(ctx context.Context, table, scope, key
 				Key:         key,
 				RequestHash: requestHash,
 				Status:      core.IdempotencyInProgress,
+				LockToken:   lockToken,
 				LockedUntil: lockedUTC,
 				ExpiresAt:   expiresUTC,
 			},
 		}, nil
+	}
+	if !isDuplicateKeyError(err) {
+		return core.AcquireResult{}, fmt.Errorf("mysql: insert idempotency key: %w", err)
 	}
 
 	tx, err := s.store.db.BeginTx(ctx, nil)
@@ -137,6 +139,13 @@ func (s *IdempotencyStore) acquireAttempt(ctx context.Context, table, scope, key
 	}
 
 	expired := !entry.ExpiresAt.After(nowUTC)
+	if !expired && entry.RequestHash != requestHash {
+		if err := tx.Commit(); err != nil {
+			return core.AcquireResult{}, fmt.Errorf("mysql: commit idempotency mismatch: %w", err)
+		}
+		return core.AcquireResult{Acquired: false, Entry: entry}, core.ErrIdempotencyPayloadMismatch
+	}
+
 	staleLock := entry.Status == core.IdempotencyInProgress && !entry.LockedUntil.After(nowUTC)
 	if expired || staleLock {
 		reclaimQuery := fmt.Sprintf(`
@@ -146,11 +155,12 @@ func (s *IdempotencyStore) acquireAttempt(ctx context.Context, table, scope, key
 			    response_status = 0,
 			    response_headers = '{}',
 			    response_body = NULL,
+			    lock_token = ?,
 			    locked_until = ?,
 			    expires_at = ?
 			WHERE scope = ? AND idempotency_key = ?
 		`, table)
-		if _, err := tx.ExecContext(ctx, reclaimQuery, requestHash, lockedUTC, expiresUTC, scope, key); err != nil {
+		if _, err := tx.ExecContext(ctx, reclaimQuery, requestHash, lockToken, lockedUTC, expiresUTC, scope, key); err != nil {
 			return core.AcquireResult{}, fmt.Errorf("mysql: reclaim idempotency key: %w", err)
 		}
 		if err := tx.Commit(); err != nil {
@@ -163,6 +173,7 @@ func (s *IdempotencyStore) acquireAttempt(ctx context.Context, table, scope, key
 				Key:         key,
 				RequestHash: requestHash,
 				Status:      core.IdempotencyInProgress,
+				LockToken:   lockToken,
 				LockedUntil: lockedUTC,
 				ExpiresAt:   expiresUTC,
 			},
@@ -173,9 +184,6 @@ func (s *IdempotencyStore) acquireAttempt(ctx context.Context, table, scope, key
 		return core.AcquireResult{}, fmt.Errorf("mysql: commit idempotency lookup: %w", err)
 	}
 
-	if entry.RequestHash != requestHash {
-		return core.AcquireResult{Acquired: false, Entry: entry}, core.ErrIdempotencyPayloadMismatch
-	}
 	if entry.Status == core.IdempotencyCompleted {
 		return core.AcquireResult{Acquired: false, Entry: entry}, nil
 	}
@@ -204,8 +212,11 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// Complete stores the final HTTP response for an acquired idempotency key.
-func (s *IdempotencyStore) Complete(ctx context.Context, scope, key string, status int, headers http.Header, body []byte, expiresAt time.Time) error {
+// Complete stores the final HTTP response for an acquired idempotency key matching lockToken.
+func (s *IdempotencyStore) Complete(ctx context.Context, scope, key, lockToken string, status int, headers http.Header, body []byte, expiresAt time.Time) error {
+	if lockToken == "" {
+		return nil
+	}
 	headersJSON := []byte("{}")
 	if len(headers) > 0 {
 		var err error
@@ -222,28 +233,31 @@ func (s *IdempotencyStore) Complete(ctx context.Context, scope, key string, stat
 		    response_headers = ?,
 		    response_body = ?,
 		    expires_at = ?
-		WHERE scope = ? AND idempotency_key = ?
+		WHERE scope = ? AND idempotency_key = ? AND status = 'in_progress' AND lock_token = ?
 	`, s.store.tableName("idempotency_keys"))
 
-	if _, err := s.store.db.ExecContext(ctx, query, status, headersJSON, body, expiresAt.UTC(), scope, key); err != nil {
+	if _, err := s.store.db.ExecContext(ctx, query, status, headersJSON, body, expiresAt.UTC(), scope, key, lockToken); err != nil {
 		return fmt.Errorf("mysql: complete idempotency key: %w", err)
 	}
 	return nil
 }
 
-// Release removes an in-progress idempotency key so clients can retry immediately.
-func (s *IdempotencyStore) Release(ctx context.Context, scope, key string) error {
-	query := fmt.Sprintf(`DELETE FROM %s WHERE scope = ? AND idempotency_key = ?`, s.store.tableName("idempotency_keys"))
-	if _, err := s.store.db.ExecContext(ctx, query, scope, key); err != nil {
+// Release removes an in-progress idempotency key matching lockToken so clients can retry immediately.
+func (s *IdempotencyStore) Release(ctx context.Context, scope, key, lockToken string) error {
+	if lockToken == "" {
+		return nil
+	}
+	query := fmt.Sprintf(`DELETE FROM %s WHERE scope = ? AND idempotency_key = ? AND status = 'in_progress' AND lock_token = ?`, s.store.tableName("idempotency_keys"))
+	if _, err := s.store.db.ExecContext(ctx, query, scope, key, lockToken); err != nil {
 		return fmt.Errorf("mysql: release idempotency key: %w", err)
 	}
 	return nil
 }
 
-// Prune deletes up to limit expired idempotency entries.
-func (s *IdempotencyStore) Prune(ctx context.Context, expiredBefore time.Time, limit int) (int64, error) {
+// PruneIdempotency deletes up to limit expired idempotency entries.
+func (s *IdempotencyStore) PruneIdempotency(ctx context.Context, expiredBefore time.Time, limit int) (int64, error) {
 	if limit <= 0 {
-		limit = 1000
+		limit = core.DefaultPruneLimit
 	}
 	query := fmt.Sprintf(`
 		DELETE FROM %s

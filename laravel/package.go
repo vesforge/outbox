@@ -46,7 +46,7 @@ type Config struct {
 	// MaxBackoff caps exponential backoff delays.
 	MaxBackoff time.Duration
 
-	// PruneAfter sets the retention age used by outbox:prune (default: 7 days).
+	// PruneAfter sets the retention age used by outbox:prune for published outbox rows (default: 7 days).
 	PruneAfter time.Duration
 }
 
@@ -62,8 +62,16 @@ func New(cfg Config) *Package {
 	return &Package{cfg: cfg}
 }
 
-// Register wires embedded schema migrations and outbox CLI commands into app.
+// Register validates schema/prefix identifiers and wires embedded schema migrations
+// and outbox CLI commands into app.
 func (p *Package) Register(app *laravel.Registrar) error {
+	if err := core.ValidateSQLIdentifier(p.cfg.Schema); err != nil {
+		return err
+	}
+	if err := core.ValidateTablePrefix(p.cfg.TablePrefix); err != nil {
+		return err
+	}
+
 	cfg := p.cfg
 	app.Migrations(db.Migration{
 		Name:          migrationName,
@@ -82,11 +90,11 @@ func (p *Package) Register(app *laravel.Registrar) error {
 // Publish persists msg into the outbox using the database connection or active
 // transaction carried by ctx (for example inside db.Transaction).
 func (p *Package) Publish(ctx context.Context, msg core.Message, opts ...core.OutboxOption) (string, error) {
-	obStore, _, _, err := StoresFromContext(ctx, p.cfg)
+	stores, err := StoresFromContext(ctx, p.cfg)
 	if err != nil {
 		return "", err
 	}
-	ob, err := core.NewOutbox(obStore, opts...)
+	ob, err := core.NewOutbox(stores.Outbox(), opts...)
 	if err != nil {
 		return "", err
 	}
@@ -96,11 +104,11 @@ func (p *Package) Publish(ctx context.Context, msg core.Message, opts ...core.Ou
 // ProcessInbox deduplicates execution of fn per (consumerGroup, messageID) using
 // the database connection or active transaction carried by ctx.
 func (p *Package) ProcessInbox(ctx context.Context, consumerGroup, messageID, topic string, fn func(context.Context) error, opts ...core.InboxOption) (bool, error) {
-	_, inboxStore, _, err := StoresFromContext(ctx, p.cfg)
+	stores, err := StoresFromContext(ctx, p.cfg)
 	if err != nil {
 		return false, err
 	}
-	inbox, err := core.NewInbox(inboxStore, opts...)
+	inbox, err := core.NewInbox(stores.Inbox(), opts...)
 	if err != nil {
 		return false, err
 	}

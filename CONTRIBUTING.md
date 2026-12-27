@@ -6,7 +6,8 @@ Thank you for contributing to `vesforge/outbox`.
 
 - **Root module (`github.com/vesforge/outbox`)**: Must remain **zero external dependencies** (Go standard library only, `go 1.23+`). Covers `core/`, `store/postgres/`, `store/mysql/`, and `migrations/`.
 - **Laravel Go sub-module (`laravel/`)**: Independent `go.mod` (`github.com/vesforge/outbox/laravel`) isolating `go.laravel.com` dependencies.
-- **Broker drivers (`drivers/*`, planned)**: Each broker SDK lives in its own sub-module so consumers only download what they use.
+- **Broker drivers (`drivers/*`)**: Each broker SDK lives in its own sub-module (for example `drivers/nats`) so consumers only download what they use.
+- **Integration suite (`integration/`)**: Real PostgreSQL 16 and MySQL 8.4 tests isolated in a separate `go.mod`.
 
 ## Local Development
 
@@ -31,6 +32,16 @@ go test -race -v ./...
 cd laravel
 GOTOOLCHAIN=auto go vet ./...
 GOTOOLCHAIN=auto go test -race -v ./...
+
+# NATS driver sub-module
+cd ../drivers/nats
+go vet ./...
+go test -race -v ./...
+
+# Integration suite (requires POSTGRES_DSN / MYSQL_DSN)
+cd ../../integration
+go vet ./...
+go test -race -v -count=1 ./...
 ```
 
 ## Pull Request Checklist

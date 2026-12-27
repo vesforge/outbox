@@ -2,31 +2,43 @@ package core
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"io"
+	"log/slog"
+	"net"
 	"net/http"
+	"strings"
 	"time"
 )
 
 const (
-	defaultIdempotencyHeader   = "Idempotency-Key"
-	defaultIdempotencyTTL      = 24 * time.Hour
-	defaultIdempotencyLock     = 30 * time.Second
-	defaultIdempotencyMaxBytes = 1 << 20 // 1 MiB
+	defaultIdempotencyHeader           = "Idempotency-Key"
+	defaultIdempotencyTTL              = 24 * time.Hour
+	defaultIdempotencyLock             = 30 * time.Second
+	defaultIdempotencyMaxBytes         = 1 << 20 // 1 MiB
+	defaultIdempotencyMaxResponseBytes = 4 << 20 // 4 MiB
+	defaultIdempotencyMaxKeyBytes      = 255
+	defaultIdempotencyStoreTimeout     = 5 * time.Second
 )
+
+var errBodyTooLarge = errors.New("request body exceeds maximum allowed size")
 
 // IdempotencyConfig configures HTTPMiddleware.
 type IdempotencyConfig struct {
-	Store        IdempotencyStore
-	HeaderName   string
-	TTL          time.Duration
-	LockDuration time.Duration
-	MaxBodyBytes int64
-	RequireKey   bool
-	ScopeFunc    func(r *http.Request) string
-	Clock        Clock
+	Store                IdempotencyStore
+	HeaderName           string
+	TTL                  time.Duration
+	LockDuration         time.Duration
+	MaxBodyBytes         int64
+	MaxResponseBodyBytes int64
+	RequireKey           bool
+	ScopeFunc            func(r *http.Request) string
+	Clock                Clock
+	OnError              func(error)
+	Logger               *slog.Logger
 }
 
 func (c *IdempotencyConfig) withDefaults() IdempotencyConfig {
@@ -43,6 +55,9 @@ func (c *IdempotencyConfig) withDefaults() IdempotencyConfig {
 	if cfg.MaxBodyBytes <= 0 {
 		cfg.MaxBodyBytes = defaultIdempotencyMaxBytes
 	}
+	if cfg.MaxResponseBodyBytes <= 0 {
+		cfg.MaxResponseBodyBytes = defaultIdempotencyMaxResponseBytes
+	}
 	if cfg.ScopeFunc == nil {
 		cfg.ScopeFunc = func(r *http.Request) string {
 			return r.Method + " " + r.URL.Path
@@ -52,6 +67,19 @@ func (c *IdempotencyConfig) withDefaults() IdempotencyConfig {
 		cfg.Clock = RealClock{}
 	}
 	return cfg
+}
+
+func (c IdempotencyConfig) reportError(err error) {
+	if err == nil {
+		return
+	}
+	if c.OnError != nil {
+		c.OnError(err)
+		return
+	}
+	if c.Logger != nil {
+		c.Logger.Error("idempotency store error", "err", err)
+	}
 }
 
 // HTTPMiddleware returns a standard net/http middleware that enforces idempotency
@@ -70,8 +98,8 @@ func HTTPMiddleware(rawCfg IdempotencyConfig) func(http.Handler) http.Handler {
 				return
 			}
 
-			key := r.Header.Get(cfg.HeaderName)
-			if key == "" {
+			rawKey := r.Header.Get(cfg.HeaderName)
+			if rawKey == "" {
 				if cfg.RequireKey {
 					http.Error(w, "missing "+cfg.HeaderName+" header", http.StatusBadRequest)
 					return
@@ -79,15 +107,27 @@ func HTTPMiddleware(rawCfg IdempotencyConfig) func(http.Handler) http.Handler {
 				next.ServeHTTP(w, r)
 				return
 			}
-
-			body, err := readAndRestoreBody(r, cfg.MaxBodyBytes)
-			if err != nil {
-				http.Error(w, "request body exceeds maximum allowed size", http.StatusRequestEntityTooLarge)
+			key := strings.TrimSpace(rawKey)
+			if key == "" || len(key) > defaultIdempotencyMaxKeyBytes {
+				http.Error(w, "invalid "+cfg.HeaderName+" header", http.StatusBadRequest)
 				return
 			}
 
-			sum := sha256.Sum256(body)
-			reqHash := hex.EncodeToString(sum[:])
+			body, err := readAndRestoreBody(r, cfg.MaxBodyBytes)
+			if err != nil {
+				var maxErr *http.MaxBytesError
+				switch {
+				case errors.Is(err, errBodyTooLarge) || errors.As(err, &maxErr):
+					http.Error(w, errBodyTooLarge.Error(), http.StatusRequestEntityTooLarge)
+				case isTimeoutError(err):
+					http.Error(w, "request body read timed out", http.StatusRequestTimeout)
+				default:
+					http.Error(w, "failed to read request body", http.StatusBadRequest)
+				}
+				return
+			}
+
+			reqHash := hashRequest(r.URL.RawQuery, body)
 			scope := cfg.ScopeFunc(r)
 			now := cfg.Clock.Now()
 
@@ -119,11 +159,20 @@ func HTTPMiddleware(rawCfg IdempotencyConfig) func(http.Handler) http.Handler {
 				return
 			}
 
+			lockToken := res.Entry.LockToken
+			release := func() {
+				relCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), defaultIdempotencyStoreTimeout)
+				defer cancel()
+				if relErr := cfg.Store.Release(relCtx, scope, key, lockToken); relErr != nil {
+					cfg.reportError(relErr)
+				}
+			}
+
 			rec := newResponseRecorder()
 			completed := false
 			defer func() {
 				if !completed {
-					_ = cfg.Store.Release(r.Context(), scope, key)
+					release()
 				}
 			}()
 
@@ -131,10 +180,16 @@ func HTTPMiddleware(rawCfg IdempotencyConfig) func(http.Handler) http.Handler {
 			completed = true
 
 			status := rec.statusCode()
-			if status >= http.StatusInternalServerError {
-				_ = cfg.Store.Release(r.Context(), scope, key)
+			respBytes := rec.body.Bytes()
+			if status >= http.StatusInternalServerError || int64(len(respBytes)) > cfg.MaxResponseBodyBytes {
+				release()
 			} else {
-				_ = cfg.Store.Complete(r.Context(), scope, key, status, rec.headers.Clone(), rec.body.Bytes(), cfg.Clock.Now().Add(cfg.TTL))
+				compCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), defaultIdempotencyStoreTimeout)
+				compErr := cfg.Store.Complete(compCtx, scope, key, lockToken, status, filterHeaders(rec.headers), respBytes, cfg.Clock.Now().Add(cfg.TTL))
+				cancel()
+				if compErr != nil {
+					cfg.reportError(compErr)
+				}
 			}
 
 			writeRecordedResponse(w, rec)
@@ -142,9 +197,25 @@ func HTTPMiddleware(rawCfg IdempotencyConfig) func(http.Handler) http.Handler {
 	}
 }
 
+func hashRequest(rawQuery string, body []byte) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte(rawQuery))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write(body)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func isTimeoutError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
 func isSafeMethod(method string) bool {
 	switch method {
-	case http.MethodGet, http.MethodHead, http.MethodOptions:
+	case http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace:
 		return true
 	default:
 		return false
@@ -156,21 +227,22 @@ func readAndRestoreBody(r *http.Request, maxBytes int64) ([]byte, error) {
 		return nil, nil
 	}
 	orig := r.Body
+	defer func() { _ = orig.Close() }()
+
 	limited := io.LimitReader(orig, maxBytes+1)
 	data, err := io.ReadAll(limited)
 	if err != nil {
 		return nil, err
 	}
 	if int64(len(data)) > maxBytes {
-		return nil, errors.New("body too large")
+		return nil, errBodyTooLarge
 	}
-	_ = orig.Close()
 	r.Body = io.NopCloser(bytes.NewReader(data))
 	return data, nil
 }
 
 func replayResponse(w http.ResponseWriter, entry IdempotencyEntry) {
-	copyHeaders(w.Header(), entry.ResponseHeaders)
+	copyHeaders(w.Header(), filterHeaders(entry.ResponseHeaders))
 	w.Header().Set("X-Idempotent-Replayed", "true")
 	status := entry.ResponseStatus
 	if status == 0 {
@@ -188,10 +260,48 @@ func writeRecordedResponse(w http.ResponseWriter, rec *responseRecorder) {
 
 func copyHeaders(dst, src http.Header) {
 	for k, vals := range src {
-		for _, v := range vals {
-			dst.Add(k, v)
+		dst[k] = append([]string(nil), vals...)
+	}
+}
+
+var hopByHopHeaders = map[string]struct{}{
+	"Connection":          {},
+	"Proxy-Connection":    {},
+	"Keep-Alive":          {},
+	"Proxy-Authenticate":  {},
+	"Proxy-Authorization": {},
+	"Te":                  {},
+	"Trailer":             {},
+	"Transfer-Encoding":   {},
+	"Upgrade":             {},
+	"Date":                {},
+	"Set-Cookie":          {},
+}
+
+func filterHeaders(src http.Header) http.Header {
+	if len(src) == 0 {
+		return http.Header{}
+	}
+	excluded := make(map[string]struct{})
+	for _, connVal := range src.Values("Connection") {
+		for _, tok := range strings.Split(connVal, ",") {
+			if name := http.CanonicalHeaderKey(strings.TrimSpace(tok)); name != "" {
+				excluded[name] = struct{}{}
+			}
 		}
 	}
+	dst := make(http.Header, len(src))
+	for k, vals := range src {
+		ck := http.CanonicalHeaderKey(k)
+		if _, skip := hopByHopHeaders[ck]; skip {
+			continue
+		}
+		if _, skip := excluded[ck]; skip {
+			continue
+		}
+		dst[k] = append([]string(nil), vals...)
+	}
+	return dst
 }
 
 type responseRecorder struct {
@@ -214,6 +324,9 @@ func (r *responseRecorder) Header() http.Header {
 
 func (r *responseRecorder) WriteHeader(code int) {
 	if r.wroteHeader {
+		return
+	}
+	if code >= 100 && code < 200 {
 		return
 	}
 	r.status = code

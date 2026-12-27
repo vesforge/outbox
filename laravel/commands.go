@@ -3,6 +3,7 @@ package outbox
 import (
 	"context"
 	"errors"
+	"flag"
 	"time"
 
 	laravel "go.laravel.com"
@@ -11,10 +12,7 @@ import (
 	"github.com/vesforge/outbox/core"
 )
 
-const (
-	defaultPruneAfter = 7 * 24 * time.Hour
-	defaultPruneLimit = 1000
-)
+const defaultPruneAfter = 7 * 24 * time.Hour
 
 var (
 	_ laravel.Command = (*relayCommand)(nil)
@@ -38,7 +36,7 @@ func (cmd *relayCommand) Run(ctx context.Context, c *console.Console) error {
 		return core.ErrNilPublisher
 	}
 
-	obStore, _, _, err := StoresFromContext(ctx, cmd.cfg)
+	stores, err := StoresFromContext(ctx, cmd.cfg)
 	if err != nil {
 		return err
 	}
@@ -60,7 +58,7 @@ func (cmd *relayCommand) Run(ctx context.Context, c *console.Console) error {
 		opts = append(opts, core.WithBackoff(cmd.cfg.BaseBackoff, cmd.cfg.MaxBackoff))
 	}
 
-	relayer, err := core.NewRelayer(obStore, cmd.cfg.Publisher, opts...)
+	relayer, err := core.NewRelayer(stores.Outbox(), cmd.cfg.Publisher, opts...)
 	if err != nil {
 		return err
 	}
@@ -74,7 +72,9 @@ func (cmd *relayCommand) Run(ctx context.Context, c *console.Console) error {
 }
 
 type pruneCommand struct {
-	cfg Config
+	cfg       Config
+	limit     int
+	olderThan time.Duration
 }
 
 func (*pruneCommand) Name() string { return "outbox:prune" }
@@ -83,31 +83,75 @@ func (*pruneCommand) Description() string {
 	return "Prune published outbox records, expired inbox records, and expired idempotency keys"
 }
 
+// Flags registers command-line flags on a fresh per-invocation copy of pruneCommand.
+func (cmd *pruneCommand) Flags(flags *flag.FlagSet) {
+	defaultOlder := cmd.cfg.PruneAfter
+	if defaultOlder <= 0 {
+		defaultOlder = defaultPruneAfter
+	}
+	flags.IntVar(&cmd.limit, "limit", core.DefaultPruneLimit, "maximum rows deleted per batch")
+	flags.DurationVar(&cmd.olderThan, "older-than", defaultOlder, "retention age for published outbox messages")
+}
+
 func (cmd *pruneCommand) Run(ctx context.Context, c *console.Console) error {
-	obStore, inboxStore, idemStore, err := StoresFromContext(ctx, cmd.cfg)
+	stores, err := StoresFromContext(ctx, cmd.cfg)
 	if err != nil {
 		return err
 	}
 
-	pruneAfter := cmd.cfg.PruneAfter
+	limit := cmd.limit
+	if limit <= 0 {
+		limit = core.DefaultPruneLimit
+	}
+	pruneAfter := cmd.olderThan
+	if pruneAfter <= 0 {
+		pruneAfter = cmd.cfg.PruneAfter
+	}
 	if pruneAfter <= 0 {
 		pruneAfter = defaultPruneAfter
 	}
-	cutoff := time.Now().UTC().Add(-pruneAfter)
 
-	outboxDeleted, err := obStore.Prune(ctx, cutoff, defaultPruneLimit)
+	now := time.Now().UTC()
+	outboxCutoff := now.Add(-pruneAfter)
+
+	outboxDeleted, err := pruneLoop(ctx, limit, func(ctx context.Context, batch int) (int64, error) {
+		return stores.Outbox().PruneOutbox(ctx, outboxCutoff, batch)
+	})
 	if err != nil {
 		return err
 	}
-	inboxDeleted, err := inboxStore.Prune(ctx, cutoff, defaultPruneLimit)
+
+	inboxDeleted, err := pruneLoop(ctx, limit, func(ctx context.Context, batch int) (int64, error) {
+		return stores.Inbox().PruneInbox(ctx, now, batch)
+	})
 	if err != nil {
 		return err
 	}
-	idemDeleted, err := idemStore.Prune(ctx, cutoff, defaultPruneLimit)
+
+	idemDeleted, err := pruneLoop(ctx, limit, func(ctx context.Context, batch int) (int64, error) {
+		return stores.Idempotency().PruneIdempotency(ctx, now, batch)
+	})
 	if err != nil {
 		return err
 	}
 
 	c.Successf("Pruned outbox=%d inbox=%d idempotency=%d", outboxDeleted, inboxDeleted, idemDeleted)
 	return nil
+}
+
+func pruneLoop(ctx context.Context, limit int, fn func(context.Context, int) (int64, error)) (int64, error) {
+	var total int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+		deleted, err := fn(ctx, limit)
+		total += deleted
+		if err != nil {
+			return total, err
+		}
+		if deleted < int64(limit) {
+			return total, nil
+		}
+	}
 }

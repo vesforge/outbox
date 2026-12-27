@@ -11,6 +11,13 @@ go get github.com/vesforge/outbox/drivers/nats
 ## Usage
 
 ```go
+import (
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+	natsdriver "github.com/vesforge/outbox/drivers/nats"
+	"github.com/vesforge/outbox/core"
+)
+
 nc, err := nats.Connect(nats.DefaultURL)
 js, err := jetstream.New(nc)
 

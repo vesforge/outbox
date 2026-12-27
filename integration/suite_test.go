@@ -229,7 +229,7 @@ func runStoreSuite(
 			t.Fatalf("PollOnce 3 expected n=0, got n=%d err=%v", n, err)
 		}
 
-		deleted, err := outboxStore.Prune(ctx, time.Now().UTC().Add(-time.Hour), 100)
+		deleted, err := outboxStore.PruneOutbox(ctx, time.Now().UTC().Add(-time.Hour), 100)
 		if err != nil || deleted != 1 {
 			t.Fatalf("Prune expected deleted=1, got %d err=%v", deleted, err)
 		}
@@ -263,6 +263,46 @@ func runStoreSuite(
 
 		if got := runs.Load(); got != 1 {
 			t.Fatalf("expected inbox callback to execute exactly once, got %d", got)
+		}
+	})
+
+	t.Run("InboxTransactionalConcurrentDedup", func(t *testing.T) {
+		reset(t)
+		inbox, err := core.NewInbox(inboxStore)
+		if err != nil {
+			t.Fatalf("NewInbox: %v", err)
+		}
+
+		var runs atomic.Int32
+		const goroutines = 10
+		var wg sync.WaitGroup
+		wg.Add(goroutines)
+		for range goroutines {
+			go func() {
+				defer wg.Done()
+				tx, err := db.BeginTx(ctx, nil)
+				if err != nil {
+					t.Errorf("BeginTx: %v", err)
+					return
+				}
+				txCtx := core.WithTx(ctx, tx)
+				if _, err := inbox.Process(txCtx, "billing-tx", "evt-tx-1", "shipment.delivered", func(context.Context) error {
+					runs.Add(1)
+					return nil
+				}); err != nil {
+					_ = tx.Rollback()
+					t.Errorf("Process in tx: %v", err)
+					return
+				}
+				if err := tx.Commit(); err != nil {
+					t.Errorf("Commit: %v", err)
+				}
+			}()
+		}
+		wg.Wait()
+
+		if got := runs.Load(); got != 1 {
+			t.Fatalf("expected transactional inbox callback to execute exactly once, got %d", got)
 		}
 	})
 

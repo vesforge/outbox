@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -389,4 +391,457 @@ func TestHTTPIdempotencyDoesNotCache5xx(t *testing.T) {
 	if calls.Load() != 2 {
 		t.Fatalf("expected 2 handler invocations, got %d", calls.Load())
 	}
+}
+
+func TestMemoryStoreHardening(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	now := time.Date(2026, 12, 27, 5, 0, 0, 0, time.UTC)
+	store := NewMemoryStore()
+
+	// Store handle accessors return usable store implementations.
+	if store.Outbox() == nil || store.Inbox() == nil || store.Idempotency() == nil {
+		t.Fatal("expected non-nil store handles from MemoryStore")
+	}
+
+	// Nil payload normalized to empty byte slice, duplicate ID rejected.
+	ob, _ := NewOutbox(store.Outbox(), WithOutboxClock(newFakeClock(now)))
+	id, err := ob.Publish(ctx, Message{ID: "dup-1", Topic: "t.nil", Payload: nil})
+	if err != nil || id != "dup-1" {
+		t.Fatalf("first publish: id=%s err=%v", id, err)
+	}
+	rec, ok := store.Get("dup-1")
+	if !ok || rec.Payload == nil {
+		t.Fatalf("expected non-nil empty payload, got ok=%v payload=%#v", ok, rec.Payload)
+	}
+	if _, err := ob.Publish(ctx, Message{ID: "dup-1", Topic: "t.nil"}); !errors.Is(err, ErrDuplicateMessageID) {
+		t.Fatalf("expected ErrDuplicateMessageID, got %v", err)
+	}
+
+	// Empty workerID rejected on MarkPublished / MarkFailed.
+	if err := store.MarkPublished(ctx, "dup-1", "", now); !errors.Is(err, ErrEmptyWorkerID) {
+		t.Fatalf("MarkPublished empty workerID expected ErrEmptyWorkerID, got %v", err)
+	}
+	if err := store.MarkFailed(ctx, "dup-1", "", "e", now, false); !errors.Is(err, ErrEmptyWorkerID) {
+		t.Fatalf("MarkFailed empty workerID expected ErrEmptyWorkerID, got %v", err)
+	}
+
+	// MarkPublished on pending (not processing) record is ignored.
+	if err := store.MarkPublished(ctx, "dup-1", "w-1", now); err != nil {
+		t.Fatalf("MarkPublished on pending: %v", err)
+	}
+	rec, _ = store.Get("dup-1")
+	if rec.Status != StatusPending {
+		t.Fatalf("expected pending record unchanged, got %s", rec.Status)
+	}
+
+	// ClaimBatch prioritizes ready pending over expired processing.
+	_, _ = ob.Publish(ctx, Message{ID: "exp-1", Topic: "t.exp", AvailableAt: now.Add(-time.Hour)})
+	_, _ = store.ClaimBatch(ctx, "dead-w", 1, time.Second, now.Add(-time.Minute))
+	// Now exp-1 is processing with expired lease, dup-1 is pending at now.
+	claimed, err := store.ClaimBatch(ctx, "live-w", 1, 30*time.Second, now)
+	if err != nil || len(claimed) != 1 || claimed[0].ID != "dup-1" {
+		t.Fatalf("expected pending dup-1 prioritized over expired exp-1, got %+v err=%v", claimed, err)
+	}
+	// Next claim gets expired exp-1.
+	claimed2, err := store.ClaimBatch(ctx, "live-w", 1, 30*time.Second, now)
+	if err != nil || len(claimed2) != 1 || claimed2[0].ID != "exp-1" {
+		t.Fatalf("expected expired exp-1 next, got %+v err=%v", claimed2, err)
+	}
+
+	// Prune methods default limit <= 0 to DefaultPruneLimit.
+	_ = store.MarkPublished(ctx, "dup-1", "live-w", now.Add(-time.Hour))
+	if n, err := store.PruneOutbox(ctx, now, 0); err != nil || n != 1 {
+		t.Fatalf("PruneOutbox expected 1, got %d err=%v", n, err)
+	}
+	_, _ = store.RecordIfAbsent(ctx, "g", "m", "t", now.Add(-2*time.Hour), now.Add(-time.Hour))
+	if n, err := store.PruneInbox(ctx, now, 0); err != nil || n != 1 {
+		t.Fatalf("PruneInbox expected 1, got %d err=%v", n, err)
+	}
+	_, _ = store.Acquire(ctx, "s", "k", "h", now.Add(-2*time.Hour), now.Add(-time.Hour), now.Add(-time.Hour))
+	if n, err := store.PruneIdempotency(ctx, now, 0); err != nil || n != 1 {
+		t.Fatalf("PruneIdempotency expected 1, got %d err=%v", n, err)
+	}
+}
+
+func TestIdempotencyFencingTokenAndStaleLockMismatch(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	now := time.Date(2026, 12, 27, 5, 0, 0, 0, time.UTC)
+	store := NewMemoryStore()
+
+	// Worker A acquires key.
+	resA, err := store.Acquire(ctx, "POST /pay", "k-fence", "hash-1", now, now.Add(10*time.Second), now.Add(time.Hour))
+	if err != nil || !resA.Acquired || resA.Entry.LockToken == "" {
+		t.Fatalf("acquire A failed: %+v err=%v", resA, err)
+	}
+
+	// Stale lock with DIFFERENT hash returns mismatch and does NOT reclaim.
+	_, err = store.Acquire(ctx, "POST /pay", "k-fence", "hash-2", now.Add(20*time.Second), now.Add(30*time.Second), now.Add(time.Hour))
+	if !errors.Is(err, ErrIdempotencyPayloadMismatch) {
+		t.Fatalf("expected payload mismatch on stale lock, got %v", err)
+	}
+
+	// Worker B reclaims stale lock with matching hash -> gets new token.
+	resB, err := store.Acquire(ctx, "POST /pay", "k-fence", "hash-1", now.Add(20*time.Second), now.Add(50*time.Second), now.Add(time.Hour))
+	if err != nil || !resB.Acquired || resB.Entry.LockToken == resA.Entry.LockToken {
+		t.Fatalf("acquire B failed or reused token: A=%q B=%+v err=%v", resA.Entry.LockToken, resB, err)
+	}
+
+	// Stale Worker A Complete/Release with old token must be ignored.
+	_ = store.Complete(ctx, "POST /pay", "k-fence", resA.Entry.LockToken, http.StatusCreated, nil, []byte("stale"), now.Add(time.Hour))
+	_ = store.Release(ctx, "POST /pay", "k-fence", resA.Entry.LockToken)
+
+	// Worker B still holds active lock.
+	_, err = store.Acquire(ctx, "POST /pay", "k-fence", "hash-1", now.Add(25*time.Second), now.Add(60*time.Second), now.Add(time.Hour))
+	if !errors.Is(err, ErrIdempotencyConflict) {
+		t.Fatalf("expected conflict because worker B still owns lock, got %v", err)
+	}
+
+	// Worker B Complete with valid token succeeds.
+	_ = store.Complete(ctx, "POST /pay", "k-fence", resB.Entry.LockToken, http.StatusOK, nil, []byte("fresh"), now.Add(time.Hour))
+	replay, err := store.Acquire(ctx, "POST /pay", "k-fence", "hash-1", now.Add(25*time.Second), now.Add(60*time.Second), now.Add(time.Hour))
+	if err != nil || replay.Acquired || string(replay.Entry.ResponseBody) != "fresh" || replay.Entry.LockToken != "" {
+		t.Fatalf("unexpected replay after B complete: %+v err=%v", replay, err)
+	}
+}
+
+func TestValidateSQLIdentifierAndTablePrefix(t *testing.T) {
+	t.Parallel()
+	if err := ValidateSQLIdentifier(strings.Repeat("a", 63)); err != nil {
+		t.Fatalf("expected 63-byte identifier valid, got %v", err)
+	}
+	if err := ValidateSQLIdentifier(strings.Repeat("a", 64)); !errors.Is(err, ErrInvalidIdentifier) {
+		t.Fatalf("expected 64-byte identifier invalid, got %v", err)
+	}
+	if err := ValidateTablePrefix(strings.Repeat("p", 20)); err != nil {
+		t.Fatalf("expected 20-byte prefix valid, got %v", err)
+	}
+	if err := ValidateTablePrefix(strings.Repeat("p", 21)); !errors.Is(err, ErrInvalidIdentifier) {
+		t.Fatalf("expected 21-byte prefix invalid, got %v", err)
+	}
+}
+
+func TestGenerateMonotonicID(t *testing.T) {
+	t.Parallel()
+	var negGen monotonicIDGen
+	// Negative timestamp is clamped to 0.
+	negID, err := negGen.next(time.UnixMilli(-1000))
+	if err != nil || len(negID) != 32 || !strings.HasPrefix(negID, "000000000000") {
+		t.Fatalf("expected clamped zero timestamp id, got %q err=%v", negID, err)
+	}
+
+	// Same millisecond burst (>4096 to exercise 12-bit sequence overflow) must remain strictly monotonic.
+	var gen monotonicIDGen
+	fixed := time.Date(2026, 12, 27, 6, 0, 0, 0, time.UTC)
+	prev, err := gen.next(fixed)
+	if err != nil {
+		t.Fatalf("gen.next: %v", err)
+	}
+	for i := range 5000 {
+		cur, err := gen.next(fixed)
+		if err != nil {
+			t.Fatalf("gen.next[%d]: %v", i, err)
+		}
+		if cur <= prev {
+			t.Fatalf("IDs not strictly monotonic at i=%d: prev=%s cur=%s", i, prev, cur)
+		}
+		prev = cur
+	}
+
+	// Backward clock step must never jump backward.
+	for i := range 100 {
+		cur, err := gen.next(fixed.Add(-time.Duration(i+1) * time.Second))
+		if err != nil {
+			t.Fatalf("gen.next backward[%d]: %v", i, err)
+		}
+		if cur <= prev {
+			t.Fatalf("ID jumped backward at step %d: prev=%s cur=%s", i, prev, cur)
+		}
+		prev = cur
+	}
+}
+
+func TestRelayerShutdownCancelDoesNotDeadLetter(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		pubErr error
+	}{
+		{"context.Canceled", context.Canceled},
+		{"context.DeadlineExceeded", context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			clk := newFakeClock(time.Date(2026, 12, 27, 5, 0, 0, 0, time.UTC))
+			store := NewMemoryStore()
+			if err := store.Insert(context.Background(), Record{
+				ID:          "final-1",
+				Topic:       "orders.created",
+				Status:      StatusPending,
+				Attempts:    0,
+				MaxAttempts: 1,
+				AvailableAt: clk.Now(),
+				CreatedAt:   clk.Now(),
+			}); err != nil {
+				t.Fatalf("Insert: %v", err)
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			relayer, err := NewRelayer(
+				store,
+				publisherFunc(func(_ context.Context, _ Record) error {
+					cancel()
+					return tc.pubErr
+				}),
+				WithWorkerID("w-shutdown"),
+				WithRelayerClock(clk),
+			)
+			if err != nil {
+				t.Fatalf("NewRelayer: %v", err)
+			}
+
+			_, err = relayer.PollOnce(ctx)
+			if !errors.Is(err, tc.pubErr) {
+				t.Fatalf("expected %v from PollOnce, got %v", tc.pubErr, err)
+			}
+			rec, ok := store.Get("final-1")
+			if !ok {
+				t.Fatal("record missing")
+			}
+			if rec.Status != StatusProcessing {
+				t.Fatalf("expected record left in processing for lease recovery, got status=%s", rec.Status)
+			}
+		})
+	}
+}
+
+func TestRelayerPoisonPanicContextAndOptions(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	clk := newFakeClock(time.Date(2026, 12, 27, 5, 0, 0, 0, time.UTC))
+	store := NewMemoryStore()
+
+	// Poison message whose Attempts already exceeded MaxAttempts transitions straight to dead.
+	_ = store.Insert(ctx, Record{
+		ID:          "poison-1",
+		Topic:       "poison",
+		Status:      StatusPending,
+		Attempts:    5,
+		MaxAttempts: 5,
+		AvailableAt: clk.Now(),
+		CreatedAt:   clk.Now(),
+	})
+
+	// Panic message gets recovered and retried/dead without crashing relayer.
+	_ = store.Insert(ctx, Record{
+		ID:          "panic-1",
+		Topic:       "panic",
+		Status:      StatusPending,
+		Attempts:    0,
+		MaxAttempts: 1,
+		AvailableAt: clk.Now(),
+		CreatedAt:   clk.Now(),
+	})
+
+	var calls int
+	pub := publisherFunc(func(_ context.Context, rec Record) error {
+		calls++
+		if rec.ID == "poison-1" {
+			t.Fatal("poison message must not be published when Attempts > MaxAttempts")
+		}
+		if rec.ID == "panic-1" {
+			panic("boom")
+		}
+		return nil
+	})
+
+	var errBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&errBuf, nil))
+	relayer, err := NewRelayer(
+		store,
+		pub,
+		WithRelayerClock(clk),
+		WithJitter(0),
+		WithLogger(logger),
+		WithPollInterval(5*time.Millisecond),
+	)
+	if err != nil {
+		t.Fatalf("NewRelayer: %v", err)
+	}
+	if relayer.workerID == "" {
+		t.Fatal("expected generated workerID")
+	}
+
+	n, err := relayer.PollOnce(ctx)
+	if err != nil || n != 2 {
+		t.Fatalf("PollOnce expected n=2 err=nil, got n=%d err=%v", n, err)
+	}
+	if calls != 1 {
+		t.Fatalf("expected 1 publish call (panic only), got %d", calls)
+	}
+	poison, _ := store.Get("poison-1")
+	if poison.Status != StatusDead {
+		t.Fatalf("expected poison-1 dead, got %s", poison.Status)
+	}
+	panicked, _ := store.Get("panic-1")
+	if panicked.Status != StatusDead || !strings.Contains(panicked.LastError, "publisher panic: boom") {
+		t.Fatalf("expected panic-1 dead with panic message, got %+v", panicked)
+	}
+
+	// Test Run with error handler and clean cancellation.
+	var handled atomic.Int32
+	failingStore := &errClaimStore{err: errors.New("db hiccup")}
+	runRelayer, _ := NewRelayer(
+		failingStore,
+		pub,
+		WithPollInterval(5*time.Millisecond),
+		WithErrorHandler(func(error) { handled.Add(1) }),
+	)
+	runCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	runErr := runRelayer.Run(runCtx)
+	if !errors.Is(runErr, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded from Run, got %v", runErr)
+	}
+	if handled.Load() == 0 {
+		t.Fatal("expected error handler to be invoked on PollOnce errors")
+	}
+}
+
+type errClaimStore struct {
+	MemoryStore
+	err error
+}
+
+func (e *errClaimStore) ClaimBatch(context.Context, string, int, time.Duration, time.Time) ([]Record, error) {
+	return nil, e.err
+}
+
+type errReader struct{ err error }
+
+func (e errReader) Read([]byte) (int, error) { return 0, e.err }
+func (e errReader) Close() error             { return nil }
+
+func TestHTTPIdempotencyHardening(t *testing.T) {
+	t.Parallel()
+	store := NewMemoryStore()
+	var onErrCalls atomic.Int32
+	handler := HTTPMiddleware(IdempotencyConfig{
+		Store:                store,
+		MaxBodyBytes:         16,
+		MaxResponseBodyBytes: 32,
+		OnError:              func(error) { onErrCalls.Add(1) },
+	})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodTrace {
+			w.WriteHeader(http.StatusContinue) // 1xx ignored by responseRecorder
+		}
+		w.Header().Set("Connection", "X-Custom-Hop")
+		w.Header().Set("X-Custom-Hop", "drop-me")
+		w.Header().Set("Date", "Sun, 27 Dec 2026 00:00:00 GMT")
+		w.Header().Set("Set-Cookie", "sid=secret")
+		w.Header().Set("X-Keep", "yes")
+		if r.URL.Query().Get("big") == "1" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(strings.Repeat("x", 64)))
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+
+	// TRACE is safe and passes through without key check.
+	reqTrace := httptest.NewRequest(http.MethodTrace, "/x", nil)
+	rrTrace := httptest.NewRecorder()
+	handler.ServeHTTP(rrTrace, reqTrace)
+	if rrTrace.Code != http.StatusCreated {
+		t.Fatalf("expected TRACE passthrough 201, got %d", rrTrace.Code)
+	}
+
+	// Whitespace-only or >255-byte key returns 400.
+	for _, badKey := range []string{"   ", strings.Repeat("k", 256)} {
+		req := httptest.NewRequest(http.MethodPost, "/x", nil)
+		req.Header.Set("Idempotency-Key", badKey)
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+		if rr.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for bad key len=%d, got %d", len(badKey), rr.Code)
+		}
+	}
+
+	// Oversized request body returns 413.
+	reqBig := httptest.NewRequest(http.MethodPost, "/x", bytes.NewBufferString(strings.Repeat("a", 32)))
+	reqBig.Header.Set("Idempotency-Key", "k-big")
+	rrBig := httptest.NewRecorder()
+	handler.ServeHTTP(rrBig, reqBig)
+	if rrBig.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized body, got %d", rrBig.Code)
+	}
+
+	// Timeout body read returns 408; generic body read returns 400.
+	reqTimeout := httptest.NewRequest(http.MethodPost, "/x", errReader{err: context.DeadlineExceeded})
+	reqTimeout.Header.Set("Idempotency-Key", "k-to")
+	rrTimeout := httptest.NewRecorder()
+	handler.ServeHTTP(rrTimeout, reqTimeout)
+	if rrTimeout.Code != http.StatusRequestTimeout {
+		t.Fatalf("expected 408 on body read timeout, got %d", rrTimeout.Code)
+	}
+
+	reqReadErr := httptest.NewRequest(http.MethodPost, "/x", errReader{err: errors.New("broken pipe")})
+	reqReadErr.Header.Set("Idempotency-Key", "k-re")
+	rrReadErr := httptest.NewRecorder()
+	handler.ServeHTTP(rrReadErr, reqReadErr)
+	if rrReadErr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on generic body read error, got %d", rrReadErr.Code)
+	}
+
+	// Query string included in hash; filtered headers on replay.
+	req1 := httptest.NewRequest(http.MethodPost, "/x?a=1", bytes.NewBufferString("ok"))
+	req1.Header.Set("Idempotency-Key", "k-q")
+	rr1 := httptest.NewRecorder()
+	handler.ServeHTTP(rr1, req1)
+	if rr1.Code != http.StatusCreated {
+		t.Fatalf("expected 201, got %d", rr1.Code)
+	}
+
+	reqDiffQ := httptest.NewRequest(http.MethodPost, "/x?a=2", bytes.NewBufferString("ok"))
+	reqDiffQ.Header.Set("Idempotency-Key", "k-q")
+	rrDiffQ := httptest.NewRecorder()
+	handler.ServeHTTP(rrDiffQ, reqDiffQ)
+	if rrDiffQ.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 on query string mismatch, got %d", rrDiffQ.Code)
+	}
+
+	reqReplay := httptest.NewRequest(http.MethodPost, "/x?a=1", bytes.NewBufferString("ok"))
+	reqReplay.Header.Set("Idempotency-Key", "k-q")
+	rrReplay := httptest.NewRecorder()
+	handler.ServeHTTP(rrReplay, reqReplay)
+	if rrReplay.Code != http.StatusCreated || rrReplay.Header().Get("X-Idempotent-Replayed") != "true" {
+		t.Fatalf("expected replayed 201, got %d", rrReplay.Code)
+	}
+	if rrReplay.Header().Get("X-Keep") != "yes" ||
+		rrReplay.Header().Get("X-Custom-Hop") != "" ||
+		rrReplay.Header().Get("Date") != "" ||
+		rrReplay.Header().Get("Set-Cookie") != "" {
+		t.Fatalf("hop-by-hop/Date/Set-Cookie headers were not filtered on replay: %+v", rrReplay.Header())
+	}
+
+	// Response exceeding MaxResponseBodyBytes is NOT cached and releases the key.
+	reqBigResp := httptest.NewRequest(http.MethodPost, "/x?big=1", bytes.NewBufferString("ok"))
+	reqBigResp.Header.Set("Idempotency-Key", "k-big-resp")
+	rrBigResp := httptest.NewRecorder()
+	handler.ServeHTTP(rrBigResp, reqBigResp)
+	if rrBigResp.Code != http.StatusOK || len(rrBigResp.Body.Bytes()) != 64 {
+		t.Fatalf("expected full 64-byte response passthrough, got code=%d len=%d", rrBigResp.Code, len(rrBigResp.Body.Bytes()))
+	}
+	reqBigResp2 := httptest.NewRequest(http.MethodPost, "/x?big=1", bytes.NewBufferString("ok"))
+	reqBigResp2.Header.Set("Idempotency-Key", "k-big-resp")
+	rrBigResp2 := httptest.NewRecorder()
+	handler.ServeHTTP(rrBigResp2, reqBigResp2)
+	if rrBigResp2.Header().Get("X-Idempotent-Replayed") != "" {
+		t.Fatal("oversized response must not be cached")
+	}
+	_ = onErrCalls.Load()
 }

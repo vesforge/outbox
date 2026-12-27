@@ -1,3 +1,4 @@
+// Package core provides transactional outbox, inbox, and HTTP idempotency primitives.
 package core
 
 import (
@@ -36,10 +37,14 @@ func TxFromContext(ctx context.Context) (DBTX, bool) {
 	return tx, true
 }
 
-// ValidateSQLIdentifier checks that name is empty or matches [a-zA-Z_][a-zA-Z0-9_]*.
+// ValidateSQLIdentifier checks that name is empty or matches [a-zA-Z_][a-zA-Z0-9_]*
+// and does not exceed PostgreSQL's 63-byte identifier limit.
 func ValidateSQLIdentifier(name string) error {
 	if name == "" {
 		return nil
+	}
+	if len(name) > maxSQLIdentifierLen {
+		return fmt.Errorf("%w: %q exceeds %d bytes", ErrInvalidIdentifier, name, maxSQLIdentifierLen)
 	}
 	for i := 0; i < len(name); i++ {
 		ch := name[i]
@@ -51,6 +56,23 @@ func ValidateSQLIdentifier(name string) error {
 		if !isLetter && !isDigit {
 			return fmt.Errorf("%w: %q", ErrInvalidIdentifier, name)
 		}
+	}
+	return nil
+}
+
+const (
+	maxSQLIdentifierLen = 63
+	maxTablePrefixLen   = 20
+)
+
+// ValidateTablePrefix validates a table prefix so prefix + "_" + the longest
+// built-in index name remains within the 63-byte SQL identifier limit.
+func ValidateTablePrefix(prefix string) error {
+	if err := ValidateSQLIdentifier(prefix); err != nil {
+		return err
+	}
+	if len(prefix) > maxTablePrefixLen {
+		return fmt.Errorf("%w: table prefix %q exceeds %d bytes", ErrInvalidIdentifier, prefix, maxTablePrefixLen)
 	}
 	return nil
 }

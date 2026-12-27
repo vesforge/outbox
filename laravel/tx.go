@@ -12,9 +12,30 @@ import (
 	"github.com/vesforge/outbox/store/postgres"
 )
 
-// ErrUnsupportedDialect is returned when the configured database dialect
-// is not supported by vesforge/outbox (supported: postgres, mysql, mariadb).
-var ErrUnsupportedDialect = errors.New("outbox/laravel: unsupported database dialect")
+var (
+	// ErrUnsupportedDialect is returned when the configured database dialect
+	// is not supported by vesforge/outbox (supported: postgres, mysql, mariadb).
+	ErrUnsupportedDialect = errors.New("outbox/laravel: unsupported database dialect")
+
+	// ErrDatabaseUnavailable is returned when ctx does not carry a usable database connection.
+	ErrDatabaseUnavailable = errors.New("outbox/laravel: database connection is unavailable")
+)
+
+// Stores bundles dialect-matched outbox, inbox, and idempotency stores.
+type Stores struct {
+	outbox      core.OutboxStore
+	inbox       core.InboxStore
+	idempotency core.IdempotencyStore
+}
+
+// Outbox returns the core.OutboxStore handle.
+func (s *Stores) Outbox() core.OutboxStore { return s.outbox }
+
+// Inbox returns the core.InboxStore handle.
+func (s *Stores) Inbox() core.InboxStore { return s.inbox }
+
+// Idempotency returns the core.IdempotencyStore handle.
+func (s *Stores) Idempotency() core.IdempotencyStore { return s.idempotency }
 
 func resolveDB(ctx context.Context, connection string) *db.DB {
 	if connection != "" {
@@ -23,41 +44,68 @@ func resolveDB(ctx context.Context, connection string) *db.DB {
 	return db.From(ctx)
 }
 
-func safeResolveDB(ctx context.Context, connection string) (conn *db.DB) {
+func safeResolveDB(ctx context.Context, connection string) (conn *db.DB, err error) {
 	defer func() {
-		if recover() != nil {
+		if recovered := recover(); recovered != nil {
 			conn = nil
+			err = fmt.Errorf("%w: %v", ErrDatabaseUnavailable, recovered)
 		}
 	}()
-	return resolveDB(ctx, connection)
+	conn = resolveDB(ctx, connection)
+	if conn == nil {
+		return nil, ErrDatabaseUnavailable
+	}
+	return conn, nil
 }
 
 // TxExtractor returns a core.TxExtractor that reads the active transaction from
 // go.laravel.com/db contexts. When ctx carries no active transaction or database
 // handle, it returns nil so the store falls back to its underlying *sql.DB pool.
+//
+// Passing an empty connection binds to whichever active transaction is on ctx
+// (including transactions wrapped with (*db.DB).AsCommitted such as
+// laraveltest.RefreshDatabase). Callers mixing multiple database connections
+// should prefer StoresFromContext, which scopes transaction extraction to the
+// resolved connection pool.
 func TxExtractor(connection string) core.TxExtractor {
 	return func(ctx context.Context) core.DBTX {
 		if tx, ok := core.TxFromContext(ctx); ok {
 			return tx
 		}
-		if !db.InTransaction(ctx) {
-			return nil
-		}
-		conn := safeResolveDB(ctx, connection)
-		if conn == nil {
+		conn, err := safeResolveDB(ctx, connection)
+		if err != nil || conn == nil || !conn.InTransaction() {
 			return nil
 		}
 		return conn
 	}
 }
 
-// StoresFromContext builds dialect-matched OutboxStore, InboxStore, and
-// IdempotencyStore instances from the go.laravel.com/db connection in ctx.
-func StoresFromContext(ctx context.Context, cfg Config) (core.OutboxStore, core.InboxStore, core.IdempotencyStore, error) {
-	conn := resolveDB(ctx, cfg.Connection)
-	extractor := TxExtractor(cfg.Connection)
+// StoresFromContext builds a dialect-matched Stores bundle from the
+// go.laravel.com/db connection in ctx. The internal transaction extractor is
+// bound to the resolved connection pool so a transaction opened on a different
+// named connection never leaks into these stores, while still recognizing
+// (*db.DB).AsCommitted test transactions where db.InTransaction(ctx) is false.
+func StoresFromContext(ctx context.Context, cfg Config) (*Stores, error) {
+	baseConn, err := safeResolveDB(ctx, cfg.Connection)
+	if err != nil {
+		return nil, err
+	}
 
-	switch conn.Dialect() {
+	extractor := func(callCtx context.Context) core.DBTX {
+		if tx, ok := core.TxFromContext(callCtx); ok {
+			return tx
+		}
+		callConn, err := safeResolveDB(callCtx, cfg.Connection)
+		if err != nil || callConn == nil || !callConn.InTransaction() {
+			return nil
+		}
+		if callConn.Pool() != baseConn.Pool() {
+			return nil
+		}
+		return callConn
+	}
+
+	switch baseConn.Dialect() {
 	case db.Postgres:
 		opts := []postgres.Option{
 			postgres.WithTxExtractor(extractor),
@@ -68,11 +116,15 @@ func StoresFromContext(ctx context.Context, cfg Config) (core.OutboxStore, core.
 		if cfg.TablePrefix != "" {
 			opts = append(opts, postgres.WithTablePrefix(cfg.TablePrefix))
 		}
-		st, err := postgres.New(conn.Pool(), opts...)
+		st, err := postgres.New(baseConn.Pool(), opts...)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, err
 		}
-		return st.Outbox(), st.Inbox(), st.Idempotency(), nil
+		return &Stores{
+			outbox:      st.Outbox(),
+			inbox:       st.Inbox(),
+			idempotency: st.Idempotency(),
+		}, nil
 
 	case db.MySQL, db.MariaDB:
 		opts := []mysql.Option{
@@ -81,19 +133,26 @@ func StoresFromContext(ctx context.Context, cfg Config) (core.OutboxStore, core.
 		if cfg.TablePrefix != "" {
 			opts = append(opts, mysql.WithTablePrefix(cfg.TablePrefix))
 		}
-		st, err := mysql.New(conn.Pool(), opts...)
+		st, err := mysql.New(baseConn.Pool(), opts...)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, err
 		}
-		return st.Outbox(), st.Inbox(), st.Idempotency(), nil
+		return &Stores{
+			outbox:      st.Outbox(),
+			inbox:       st.Inbox(),
+			idempotency: st.Idempotency(),
+		}, nil
 
 	default:
-		return nil, nil, nil, fmt.Errorf("%w: %v", ErrUnsupportedDialect, conn.Dialect())
+		return nil, fmt.Errorf("%w: %v", ErrUnsupportedDialect, baseConn.Dialect())
 	}
 }
 
 func migrateFromContext(ctx context.Context, cfg Config) error {
-	conn := resolveDB(ctx, cfg.Connection)
+	conn, err := safeResolveDB(ctx, cfg.Connection)
+	if err != nil {
+		return err
+	}
 	switch conn.Dialect() {
 	case db.Postgres:
 		var opts []postgres.Option

@@ -6,6 +6,7 @@
 | --- | --- | --- |
 | `github.com/vesforge/outbox` | `0.x` (pre-release) | Yes |
 | `github.com/vesforge/outbox/laravel` | `0.x` (pre-release) | Yes |
+| `github.com/vesforge/outbox/drivers/nats` | `0.x` (pre-release) | Yes |
 
 ## Reporting a Vulnerability
 

@@ -67,8 +67,13 @@ err := db.Transaction(r, func(ctx context.Context) error {
 ### 3. Transactional Inbox Deduplication
 
 ```go
-executed, err := bootstrap.Outbox.ProcessInbox(ctx, "billing-service", msg.ID, msg.Topic, func(txCtx context.Context) error {
-	return createInvoice(txCtx, msg.Payload)
+var executed bool
+err := db.Transaction(ctx, func(txCtx context.Context) error {
+	var err error
+	executed, err = bootstrap.Outbox.ProcessInbox(txCtx, "billing-service", msg.ID, msg.Topic, func(txCtx context.Context) error {
+		return createInvoice(txCtx, msg.Payload)
+	})
+	return err
 })
 ```
 

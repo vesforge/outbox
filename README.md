@@ -12,7 +12,7 @@ Transactional **Outbox**, **Inbox**, and **HTTP Idempotency** building blocks fo
 | --- | --- |
 | `core` | `Outbox`, `Relayer`, `Inbox`, `HTTPMiddleware`, `DBTX`/`WithTx`, store/publisher interfaces, and `MemoryStore` |
 | `store/postgres` | PostgreSQL `database/sql` store (`FOR UPDATE SKIP LOCKED`, schema/prefix options, `Migrate`) |
-| `store/mysql` | MySQL 8+ `database/sql` store (`FOR UPDATE SKIP LOCKED`, `INSERT IGNORE`, prefix option, `Migrate`) |
+| `store/mysql` | MySQL 8.0+ / MariaDB 10.6+ `database/sql` store (`FOR UPDATE SKIP LOCKED`, duplicate-key `INSERT`, prefix option, `Migrate`) |
 | `migrations` | Embedded PostgreSQL and MySQL DDL (`//go:embed`) |
 | `laravel` | Thin `go.laravel.com v0.7.0` adapter sub-module (`laravel.Package`, `Idempotency` middleware, `outbox:relay` & `outbox:prune` CLI) |
 | `drivers/nats` | NATS JetStream `core.Publisher` sub-module with `Nats-Msg-Id` deduplication and header propagation |
@@ -44,7 +44,8 @@ relayer, err := core.NewRelayer(pgStore.Outbox(), myPublisher, core.WithBatchSiz
 _, err = relayer.PollOnce(ctx)
 ```
 
-For MySQL 8+, swap in `mysql.New(sqlDB, mysql.WithTablePrefix("logistics"))`.
+For MySQL 8.0+ or MariaDB 10.6+, swap in `mysql.New(sqlDB, mysql.WithTablePrefix("logistics"))`.
+Ensure your MySQL/MariaDB DSN includes `?parseTime=true&loc=UTC` so `DATETIME(6)` columns scan as UTC `time.Time` values.
 
 ### HTTP Idempotency Middleware
 

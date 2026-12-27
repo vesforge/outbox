@@ -19,6 +19,10 @@ CREATE INDEX IF NOT EXISTS idx_outbox_messages_poll
     ON outbox_messages (status, available_at, id)
     WHERE status IN ('pending', 'processing');
 
+CREATE INDEX IF NOT EXISTS idx_outbox_messages_lease
+    ON outbox_messages (locked_until, id)
+    WHERE status = 'processing';
+
 CREATE INDEX IF NOT EXISTS idx_outbox_messages_published_at
     ON outbox_messages (published_at)
     WHERE status = 'published';
@@ -43,6 +47,7 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
     response_status  INTEGER NOT NULL DEFAULT 0,
     response_headers JSONB NOT NULL DEFAULT '{}'::jsonb,
     response_body    BYTEA NULL,
+    lock_token       VARCHAR(64) NOT NULL DEFAULT '',
     locked_until     TIMESTAMPTZ NOT NULL,
     expires_at       TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (scope, idempotency_key)

@@ -27,12 +27,18 @@ type idemKey struct {
 // MemoryStore is a concurrency-safe in-memory implementation of OutboxStore,
 // InboxStore, and IdempotencyStore intended for unit tests and local development.
 type MemoryStore struct {
-	mu      sync.Mutex
-	outbox  map[string]Record
-	inbox   map[inboxKey]inboxRecord
-	idemp   map[idemKey]IdempotencyEntry
-	order   []string
+	mu     sync.Mutex
+	outbox map[string]Record
+	inbox  map[inboxKey]inboxRecord
+	idemp  map[idemKey]IdempotencyEntry
+	order  []string
 }
+
+var (
+	_ OutboxStore      = (*MemoryStore)(nil)
+	_ InboxStore       = (*MemoryStore)(nil)
+	_ IdempotencyStore = (*MemoryStore)(nil)
+)
 
 // NewMemoryStore initializes a new MemoryStore.
 func NewMemoryStore() *MemoryStore {
@@ -43,21 +49,35 @@ func NewMemoryStore() *MemoryStore {
 	}
 }
 
+// Outbox returns the OutboxStore handle for this MemoryStore.
+func (s *MemoryStore) Outbox() OutboxStore { return s }
+
+// Inbox returns the InboxStore handle for this MemoryStore.
+func (s *MemoryStore) Inbox() InboxStore { return s }
+
+// Idempotency returns the IdempotencyStore handle for this MemoryStore.
+func (s *MemoryStore) Idempotency() IdempotencyStore { return s }
+
 // Insert stores a new outbox record.
 func (s *MemoryStore) Insert(_ context.Context, rec Record) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	rec.Payload = cloneBytes(rec.Payload)
-	rec.Headers = cloneHeaders(rec.Headers)
-	if _, exists := s.outbox[rec.ID]; !exists {
-		s.order = append(s.order, rec.ID)
+	if _, exists := s.outbox[rec.ID]; exists {
+		return ErrDuplicateMessageID
 	}
+	if rec.Payload == nil {
+		rec.Payload = []byte{}
+	} else {
+		rec.Payload = cloneBytes(rec.Payload)
+	}
+	rec.Headers = cloneHeaders(rec.Headers)
+	s.order = append(s.order, rec.ID)
 	s.outbox[rec.ID] = rec
 	return nil
 }
 
-// ClaimBatch leases up to limit ready records (pending or expired processing leases).
+// ClaimBatch leases up to limit ready records (pending first, then expired processing leases).
 func (s *MemoryStore) ClaimBatch(_ context.Context, workerID string, limit int, leaseDuration time.Duration, now time.Time) ([]Record, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -66,29 +86,41 @@ func (s *MemoryStore) ClaimBatch(_ context.Context, workerID string, limit int, 
 		return nil, nil
 	}
 
-	claimed := make([]Record, 0, min(limit, len(s.order)))
-	// Sort by (AvailableAt, ID) for deterministic polling order.
-	candidates := make([]Record, 0, len(s.outbox))
+	var pending []Record
+	var expired []Record
 	for _, id := range s.order {
 		rec := s.outbox[id]
-		isPendingReady := rec.Status == StatusPending && !rec.AvailableAt.After(now)
-		isLeaseExpired := rec.Status == StatusProcessing && rec.LockedUntil != nil && !rec.LockedUntil.After(now)
-		if isPendingReady || isLeaseExpired {
-			candidates = append(candidates, rec)
+		if rec.Status == StatusPending && !rec.AvailableAt.After(now) {
+			pending = append(pending, rec)
+		} else if rec.Status == StatusProcessing && rec.LockedUntil != nil && !rec.LockedUntil.After(now) {
+			expired = append(expired, rec)
 		}
 	}
-	sort.Slice(candidates, func(i, j int) bool {
-		if !candidates[i].AvailableAt.Equal(candidates[j].AvailableAt) {
-			return candidates[i].AvailableAt.Before(candidates[j].AvailableAt)
-		}
-		return candidates[i].ID < candidates[j].ID
-	})
+	sortByAvailableAndID := func(recs []Record) {
+		sort.Slice(recs, func(i, j int) bool {
+			if !recs[i].AvailableAt.Equal(recs[j].AvailableAt) {
+				return recs[i].AvailableAt.Before(recs[j].AvailableAt)
+			}
+			return recs[i].ID < recs[j].ID
+		})
+	}
+	sortByAvailableAndID(pending)
+	sortByAvailableAndID(expired)
 
-	leaseEnd := now.Add(leaseDuration)
-	for _, rec := range candidates {
-		if len(claimed) >= limit {
-			break
+	selected := pending
+	if len(selected) > limit {
+		selected = selected[:limit]
+	} else if rem := limit - len(selected); rem > 0 && len(expired) > 0 {
+		if len(expired) > rem {
+			expired = expired[:rem]
 		}
+		selected = append(selected, expired...)
+	}
+	sortByAvailableAndID(selected)
+
+	claimed := make([]Record, 0, len(selected))
+	leaseEnd := now.Add(leaseDuration)
+	for _, rec := range selected {
 		rec.Status = StatusProcessing
 		rec.Attempts++
 		rec.LockedBy = workerID
@@ -106,6 +138,9 @@ func (s *MemoryStore) ClaimBatch(_ context.Context, workerID string, limit int, 
 
 // MarkPublished transitions a leased record to StatusPublished.
 func (s *MemoryStore) MarkPublished(_ context.Context, id, workerID string, publishedAt time.Time) error {
+	if workerID == "" {
+		return ErrEmptyWorkerID
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -113,7 +148,7 @@ func (s *MemoryStore) MarkPublished(_ context.Context, id, workerID string, publ
 	if !ok {
 		return ErrRecordNotFound
 	}
-	if rec.LockedBy != workerID {
+	if rec.Status != StatusProcessing || rec.LockedBy != workerID {
 		return nil
 	}
 	rec.Status = StatusPublished
@@ -128,6 +163,9 @@ func (s *MemoryStore) MarkPublished(_ context.Context, id, workerID string, publ
 
 // MarkFailed updates a leased record for retry or marks it StatusDead.
 func (s *MemoryStore) MarkFailed(_ context.Context, id, workerID, errMsg string, nextAvailableAt time.Time, dead bool) error {
+	if workerID == "" {
+		return ErrEmptyWorkerID
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -135,7 +173,7 @@ func (s *MemoryStore) MarkFailed(_ context.Context, id, workerID, errMsg string,
 	if !ok {
 		return ErrRecordNotFound
 	}
-	if rec.LockedBy != workerID {
+	if rec.Status != StatusProcessing || rec.LockedBy != workerID {
 		return nil
 	}
 	rec.LockedBy = ""
@@ -151,8 +189,11 @@ func (s *MemoryStore) MarkFailed(_ context.Context, id, workerID, errMsg string,
 	return nil
 }
 
-// Prune removes published outbox records older than publishedBefore.
-func (s *MemoryStore) Prune(_ context.Context, publishedBefore time.Time, limit int) (int64, error) {
+// PruneOutbox removes up to limit published outbox records older than publishedBefore.
+func (s *MemoryStore) PruneOutbox(_ context.Context, publishedBefore time.Time, limit int) (int64, error) {
+	if limit <= 0 {
+		limit = DefaultPruneLimit
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -163,7 +204,7 @@ func (s *MemoryStore) Prune(_ context.Context, publishedBefore time.Time, limit 
 		if !ok {
 			continue
 		}
-		if (limit <= 0 || int(deleted) < limit) &&
+		if int(deleted) < limit &&
 			rec.Status == StatusPublished &&
 			rec.PublishedAt != nil &&
 			rec.PublishedAt.Before(publishedBefore) {
@@ -208,14 +249,17 @@ func (s *MemoryStore) RecordIfAbsent(_ context.Context, consumerGroup, messageID
 	return true, nil
 }
 
-// PruneInbox deletes expired inbox entries.
+// PruneInbox deletes up to limit expired inbox entries.
 func (s *MemoryStore) PruneInbox(_ context.Context, expiredBefore time.Time, limit int) (int64, error) {
+	if limit <= 0 {
+		limit = DefaultPruneLimit
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	var deleted int64
 	for k, v := range s.inbox {
-		if limit > 0 && int(deleted) >= limit {
+		if int(deleted) >= limit {
 			break
 		}
 		if v.expiresAt.Before(expiredBefore) {
@@ -228,19 +272,24 @@ func (s *MemoryStore) PruneInbox(_ context.Context, expiredBefore time.Time, lim
 
 // Acquire claims an idempotency key or returns the existing entry.
 func (s *MemoryStore) Acquire(_ context.Context, scope, key, requestHash string, now, lockedUntil, expiresAt time.Time) (AcquireResult, error) {
+	token, err := GenerateLockToken()
+	if err != nil {
+		return AcquireResult{}, err
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	k := idemKey{scope: scope, key: key}
 	if existing, ok := s.idemp[k]; ok && existing.ExpiresAt.After(now) {
 		if existing.RequestHash != requestHash {
-			return AcquireResult{Acquired: false, Entry: cloneEntry(existing)}, ErrIdempotencyPayloadMismatch
+			return AcquireResult{Acquired: false, Entry: cloneEntryPublic(existing)}, ErrIdempotencyPayloadMismatch
 		}
 		if existing.Status == IdempotencyCompleted {
-			return AcquireResult{Acquired: false, Entry: cloneEntry(existing)}, nil
+			return AcquireResult{Acquired: false, Entry: cloneEntryPublic(existing)}, nil
 		}
 		if existing.LockedUntil.After(now) {
-			return AcquireResult{Acquired: false, Entry: cloneEntry(existing)}, ErrIdempotencyConflict
+			return AcquireResult{Acquired: false, Entry: cloneEntryPublic(existing)}, ErrIdempotencyConflict
 		}
 	}
 
@@ -249,6 +298,7 @@ func (s *MemoryStore) Acquire(_ context.Context, scope, key, requestHash string,
 		Key:         key,
 		RequestHash: requestHash,
 		Status:      IdempotencyInProgress,
+		LockToken:   token,
 		LockedUntil: lockedUntil.UTC(),
 		ExpiresAt:   expiresAt.UTC(),
 	}
@@ -256,14 +306,14 @@ func (s *MemoryStore) Acquire(_ context.Context, scope, key, requestHash string,
 	return AcquireResult{Acquired: true, Entry: cloneEntry(entry)}, nil
 }
 
-// Complete stores the final HTTP response for an idempotency key.
-func (s *MemoryStore) Complete(_ context.Context, scope, key string, status int, headers http.Header, body []byte, expiresAt time.Time) error {
+// Complete stores the final HTTP response for an acquired idempotency key matching lockToken.
+func (s *MemoryStore) Complete(_ context.Context, scope, key, lockToken string, status int, headers http.Header, body []byte, expiresAt time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	k := idemKey{scope: scope, key: key}
 	entry, ok := s.idemp[k]
-	if !ok {
+	if !ok || entry.Status != IdempotencyInProgress || lockToken == "" || entry.LockToken != lockToken {
 		return nil
 	}
 	entry.Status = IdempotencyCompleted
@@ -275,23 +325,31 @@ func (s *MemoryStore) Complete(_ context.Context, scope, key string, status int,
 	return nil
 }
 
-// Release removes an in-progress idempotency lock so clients can retry.
-func (s *MemoryStore) Release(_ context.Context, scope, key string) error {
+// Release removes an in-progress idempotency lock matching lockToken so clients can retry.
+func (s *MemoryStore) Release(_ context.Context, scope, key, lockToken string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	delete(s.idemp, idemKey{scope: scope, key: key})
+	k := idemKey{scope: scope, key: key}
+	entry, ok := s.idemp[k]
+	if !ok || entry.Status != IdempotencyInProgress || lockToken == "" || entry.LockToken != lockToken {
+		return nil
+	}
+	delete(s.idemp, k)
 	return nil
 }
 
-// PruneIdempotency removes expired idempotency entries.
+// PruneIdempotency removes up to limit expired idempotency entries.
 func (s *MemoryStore) PruneIdempotency(_ context.Context, expiredBefore time.Time, limit int) (int64, error) {
+	if limit <= 0 {
+		limit = DefaultPruneLimit
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	var deleted int64
 	for k, v := range s.idemp {
-		if limit > 0 && int(deleted) >= limit {
+		if int(deleted) >= limit {
 			break
 		}
 		if v.ExpiresAt.Before(expiredBefore) {
@@ -305,5 +363,11 @@ func (s *MemoryStore) PruneIdempotency(_ context.Context, expiredBefore time.Tim
 func cloneEntry(e IdempotencyEntry) IdempotencyEntry {
 	e.ResponseHeaders = e.ResponseHeaders.Clone()
 	e.ResponseBody = cloneBytes(e.ResponseBody)
+	return e
+}
+
+func cloneEntryPublic(e IdempotencyEntry) IdempotencyEntry {
+	e = cloneEntry(e)
+	e.LockToken = ""
 	return e
 }

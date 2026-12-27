@@ -15,14 +15,20 @@ type InboxStore struct {
 	store *Store
 }
 
-// RecordIfAbsent inserts (consumerGroup, messageID) using an active transaction from ctx when present.
-// It returns true when the row was inserted, or false when the message was already recorded.
+// RecordIfAbsent inserts (consumerGroup, messageID) using an active transaction from ctx when present,
+// or reclaims an existing row whose expires_at <= processedAt.
+// It returns true when the row was inserted or reclaimed, or false when an unexpired entry already exists.
 func (i *InboxStore) RecordIfAbsent(ctx context.Context, consumerGroup, messageID, topic string, processedAt, expiresAt time.Time) (bool, error) {
+	table := i.store.tableName("inbox_messages")
 	query := fmt.Sprintf(`
 		INSERT INTO %s (consumer_group, message_id, topic, processed_at, expires_at)
 		VALUES ($1, $2, $3, $4, $5)
-		ON CONFLICT (consumer_group, message_id) DO NOTHING
-	`, i.store.tableName("inbox_messages"))
+		ON CONFLICT (consumer_group, message_id) DO UPDATE
+		    SET topic = EXCLUDED.topic,
+		        processed_at = EXCLUDED.processed_at,
+		        expires_at = EXCLUDED.expires_at
+		    WHERE %s.expires_at <= EXCLUDED.processed_at
+	`, table, table)
 
 	res, err := i.store.txOrDB(ctx).ExecContext(ctx, query,
 		consumerGroup,
@@ -41,10 +47,10 @@ func (i *InboxStore) RecordIfAbsent(ctx context.Context, consumerGroup, messageI
 	return affected > 0, nil
 }
 
-// Prune deletes up to limit expired inbox records older than expiredBefore.
-func (i *InboxStore) Prune(ctx context.Context, expiredBefore time.Time, limit int) (int64, error) {
+// PruneInbox deletes up to limit expired inbox records older than expiredBefore.
+func (i *InboxStore) PruneInbox(ctx context.Context, expiredBefore time.Time, limit int) (int64, error) {
 	if limit <= 0 {
-		limit = 1000
+		limit = core.DefaultPruneLimit
 	}
 	table := i.store.tableName("inbox_messages")
 	query := fmt.Sprintf(`

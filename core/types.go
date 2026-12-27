@@ -10,29 +10,37 @@ import (
 type Status string
 
 const (
-	StatusPending    Status = "pending"
+	// StatusPending indicates a record is awaiting delivery.
+	StatusPending Status = "pending"
+	// StatusProcessing indicates a record is currently leased by a worker.
 	StatusProcessing Status = "processing"
-	StatusPublished  Status = "published"
-	StatusDead       Status = "dead"
+	// StatusPublished indicates a record has been successfully published.
+	StatusPublished Status = "published"
+	// StatusDead indicates a record exhausted its retry budget.
+	StatusDead Status = "dead"
 )
 
 // IdempotencyStatus represents the lifecycle state of an HTTP idempotency key.
 type IdempotencyStatus string
 
 const (
+	// IdempotencyInProgress indicates a request holds the key lock.
 	IdempotencyInProgress IdempotencyStatus = "in_progress"
-	IdempotencyCompleted  IdempotencyStatus = "completed"
+	// IdempotencyCompleted indicates a response is cached for replay.
+	IdempotencyCompleted IdempotencyStatus = "completed"
 )
 
 // Sentinel errors returned by core components.
 var (
-	ErrEmptyTopic                = errors.New("outbox: message topic is required")
-	ErrEmptyConsumerGroup        = errors.New("inbox: consumer group is required")
-	ErrEmptyMessageID            = errors.New("inbox: message id is required")
-	ErrNilStore                  = errors.New("outbox: store is required")
-	ErrNilPublisher              = errors.New("outbox: publisher is required")
-	ErrRecordNotFound            = errors.New("outbox: record not found")
-	ErrIdempotencyConflict       = errors.New("idempotency: request with same key is already in progress")
+	ErrEmptyTopic                 = errors.New("outbox: message topic is required")
+	ErrEmptyConsumerGroup         = errors.New("inbox: consumer group is required")
+	ErrEmptyMessageID             = errors.New("inbox: message id is required")
+	ErrEmptyWorkerID              = errors.New("outbox: worker id is required")
+	ErrDuplicateMessageID         = errors.New("outbox: duplicate message id")
+	ErrNilStore                   = errors.New("outbox: store is required")
+	ErrNilPublisher               = errors.New("outbox: publisher is required")
+	ErrRecordNotFound             = errors.New("outbox: record not found")
+	ErrIdempotencyConflict        = errors.New("idempotency: request with same key is already in progress")
 	ErrIdempotencyPayloadMismatch = errors.New("idempotency: request payload does not match existing key")
 )
 
@@ -74,6 +82,7 @@ type IdempotencyEntry struct {
 	ResponseStatus  int
 	ResponseHeaders http.Header
 	ResponseBody    []byte
+	LockToken       string
 	LockedUntil     time.Time
 	ExpiresAt       time.Time
 }
