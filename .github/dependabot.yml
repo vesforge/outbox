@@ -9,3 +9,13 @@ updates:
     directory: /laravel
     schedule:
       interval: weekly
+
+  - package-ecosystem: gomod
+    directory: /drivers/nats
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: gomod
+    directory: /integration
+    schedule:
+      interval: weekly

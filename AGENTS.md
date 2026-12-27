@@ -6,7 +6,9 @@
 - `github.com/vesforge/outbox/store/postgres` — PostgreSQL `database/sql` implementation (`FOR UPDATE SKIP LOCKED`, `WithSchema`, `WithTablePrefix`, `WithTxExtractor`, `Migrate`).
 - `github.com/vesforge/outbox/store/mysql` — MySQL 8+ `database/sql` implementation (`FOR UPDATE SKIP LOCKED`, `INSERT IGNORE`, `WithTablePrefix`, `WithTxExtractor`, `Migrate`).
 - `github.com/vesforge/outbox/migrations` — embedded SQL migrations (`PostgresFS`, `MySQLFS`).
-- `laravel/` — planned sub-module for `go.laravel.com` (`github.com/vesforge/outbox/laravel`).
+- `github.com/vesforge/outbox/laravel` — thin adapter sub-module for `go.laravel.com v0.7.0` (`package outbox`).
+- `github.com/vesforge/outbox/drivers/nats` — NATS JetStream `core.Publisher` sub-module (`Nats-Msg-Id` deduplication).
+- `github.com/vesforge/outbox/integration` — real PostgreSQL & MySQL integration test suite (`POSTGRES_DSN`, `MYSQL_DSN`).
 
 ## Integration Rules
 

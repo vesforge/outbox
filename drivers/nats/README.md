@@ -1,0 +1,25 @@
+# `github.com/vesforge/outbox/drivers/nats`
+
+NATS JetStream `core.Publisher` driver for `github.com/vesforge/outbox`. Lives in its own `go.mod` so consumers only download `github.com/nats-io/nats.go` when they use NATS.
+
+## Installation
+
+```bash
+go get github.com/vesforge/outbox/drivers/nats
+```
+
+## Usage
+
+```go
+nc, err := nats.Connect(nats.DefaultURL)
+js, err := jetstream.New(nc)
+
+pub, err := natsdriver.New(js, natsdriver.WithSubjectPrefix("logistics."))
+relayer, err := core.NewRelayer(pgStore.Outbox(), pub, core.WithBatchSize(50))
+```
+
+Every published message sets:
+- `Nats-Msg-Id` to the outbox record `ID` for JetStream server-side deduplication.
+- `X-Outbox-Topic` to `rec.Topic`.
+- `X-Outbox-Aggregate-Key` to `rec.AggregateKey` (when non-empty).
+- All entries from `rec.Headers` (such as OpenTelemetry `traceparent`).
