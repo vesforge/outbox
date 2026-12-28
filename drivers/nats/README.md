@@ -29,4 +29,4 @@ Every published message sets:
 - `Nats-Msg-Id` to the outbox record `ID` for JetStream server-side deduplication.
 - `X-Outbox-Topic` to `rec.Topic`.
 - `X-Outbox-Aggregate-Key` to `rec.AggregateKey` (when non-empty).
-- All entries from `rec.Headers` (such as OpenTelemetry `traceparent`).
+- Valid entries from `rec.Headers` with exact casing preserved (such as OpenTelemetry `traceparent`). Reserved `Nats-*`, `X-Outbox-Topic`, `X-Outbox-Aggregate-Key`, and invalid header keys (whitespace, `:`, non-ASCII, or control characters) are stripped; subjects are validated against wildcards, empty tokens, whitespace, and control characters (`ErrInvalidSubject`).

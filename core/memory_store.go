@@ -79,6 +79,9 @@ func (s *MemoryStore) Insert(_ context.Context, rec Record) error {
 
 // ClaimBatch leases up to limit ready records (pending first, then expired processing leases).
 func (s *MemoryStore) ClaimBatch(_ context.Context, workerID string, limit int, leaseDuration time.Duration, now time.Time) ([]Record, error) {
+	if workerID == "" {
+		return nil, ErrEmptyWorkerID
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -86,13 +89,14 @@ func (s *MemoryStore) ClaimBatch(_ context.Context, workerID string, limit int, 
 		return nil, nil
 	}
 
+	nowUTC := now.UTC().Truncate(time.Microsecond)
 	var pending []Record
 	var expired []Record
 	for _, id := range s.order {
 		rec := s.outbox[id]
-		if rec.Status == StatusPending && !rec.AvailableAt.After(now) {
+		if rec.Status == StatusPending && !rec.AvailableAt.After(nowUTC) {
 			pending = append(pending, rec)
-		} else if rec.Status == StatusProcessing && rec.LockedUntil != nil && !rec.LockedUntil.After(now) {
+		} else if rec.Status == StatusProcessing && rec.LockedUntil != nil && !rec.LockedUntil.After(nowUTC) {
 			expired = append(expired, rec)
 		}
 	}
@@ -119,7 +123,7 @@ func (s *MemoryStore) ClaimBatch(_ context.Context, workerID string, limit int, 
 	sortByAvailableAndID(selected)
 
 	claimed := make([]Record, 0, len(selected))
-	leaseEnd := now.Add(leaseDuration)
+	leaseEnd := nowUTC.Add(leaseDuration).Truncate(time.Microsecond)
 	for _, rec := range selected {
 		rec.Status = StatusProcessing
 		rec.Attempts++
@@ -131,6 +135,14 @@ func (s *MemoryStore) ClaimBatch(_ context.Context, workerID string, limit int, 
 		out := rec
 		out.Payload = cloneBytes(rec.Payload)
 		out.Headers = cloneHeaders(rec.Headers)
+		if rec.LockedUntil != nil {
+			lu := *rec.LockedUntil
+			out.LockedUntil = &lu
+		}
+		if rec.PublishedAt != nil {
+			pa := *rec.PublishedAt
+			out.PublishedAt = &pa
+		}
 		claimed = append(claimed, out)
 	}
 	return claimed, nil
@@ -189,6 +201,33 @@ func (s *MemoryStore) MarkFailed(_ context.Context, id, workerID, errMsg string,
 	return nil
 }
 
+// ReleasePending returns a claimed-but-unattempted record to pending without burning an attempt.
+// It preserves AvailableAt and fences on expectedLockedUntil.
+func (s *MemoryStore) ReleasePending(_ context.Context, id, workerID string, expectedLockedUntil time.Time) error {
+	if workerID == "" {
+		return ErrEmptyWorkerID
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rec, ok := s.outbox[id]
+	if !ok || rec.Status != StatusProcessing || rec.LockedBy != workerID {
+		return nil
+	}
+	want := expectedLockedUntil.UTC().Truncate(time.Microsecond)
+	if rec.LockedUntil == nil || !rec.LockedUntil.UTC().Truncate(time.Microsecond).Equal(want) {
+		return nil
+	}
+	rec.Status = StatusPending
+	if rec.Attempts > 0 {
+		rec.Attempts--
+	}
+	rec.LockedBy = ""
+	rec.LockedUntil = nil
+	s.outbox[id] = rec
+	return nil
+}
+
 // PruneOutbox removes up to limit published outbox records older than publishedBefore.
 func (s *MemoryStore) PruneOutbox(_ context.Context, publishedBefore time.Time, limit int) (int64, error) {
 	if limit <= 0 {
@@ -214,6 +253,7 @@ func (s *MemoryStore) PruneOutbox(_ context.Context, publishedBefore time.Time, 
 		}
 		kept = append(kept, id)
 	}
+	clear(s.order[len(kept):])
 	s.order = kept
 	return deleted, nil
 }
@@ -229,6 +269,14 @@ func (s *MemoryStore) Get(id string) (Record, bool) {
 	}
 	rec.Payload = cloneBytes(rec.Payload)
 	rec.Headers = cloneHeaders(rec.Headers)
+	if rec.LockedUntil != nil {
+		t := *rec.LockedUntil
+		rec.LockedUntil = &t
+	}
+	if rec.PublishedAt != nil {
+		t := *rec.PublishedAt
+		rec.PublishedAt = &t
+	}
 	return rec, true
 }
 

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"go.laravel.com/web"
 
@@ -117,7 +118,7 @@ func (m Idempotency) Handle(r *web.Request, next web.Next) *web.Response {
 		return next(r)
 	}
 	key := strings.TrimSpace(rawKey)
-	if key == "" || len(key) > defaultMaxKeyBytes {
+	if !isValidIdempotencyKey(key) {
 		return plainError(http.StatusBadRequest, "invalid "+headerName+" header")
 	}
 
@@ -129,6 +130,7 @@ func (m Idempotency) Handle(r *web.Request, next web.Next) *web.Response {
 			TablePrefix: m.TablePrefix,
 		})
 		if err != nil {
+			m.reportError(err)
 			return plainError(http.StatusInternalServerError, "failed to resolve idempotency store")
 		}
 		store = stores.Idempotency()
@@ -172,6 +174,10 @@ func (m Idempotency) Handle(r *web.Request, next web.Next) *web.Response {
 	if m.ScopeFunc != nil {
 		scope = m.ScopeFunc(r)
 	}
+	if len(scope) > defaultMaxKeyBytes || !utf8.ValidString(scope) || strings.ContainsRune(scope, 0) {
+		sum := sha256.Sum256([]byte(scope))
+		scope = "sha256:" + hex.EncodeToString(sum[:])
+	}
 
 	reqHash := hashRequest(r.URL.RawQuery, body)
 	now := clock.Now()
@@ -186,6 +192,7 @@ func (m Idempotency) Handle(r *web.Request, next web.Next) *web.Response {
 			resp.Header.Set("Retry-After", "1")
 			return resp
 		default:
+			m.reportError(err)
 			return plainError(http.StatusInternalServerError, "failed to acquire idempotency lock")
 		}
 	}
@@ -263,6 +270,18 @@ func isLikelyStreamedResponse(res *web.Response) bool {
 	status := cmp.Or(res.Status, http.StatusOK)
 	if status == http.StatusNoContent || status == http.StatusNotModified || (status >= 300 && status < 400) {
 		return false
+	}
+	return true
+}
+
+func isValidIdempotencyKey(key string) bool {
+	if key == "" || len(key) > defaultMaxKeyBytes || !utf8.ValidString(key) {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		if key[i] < 0x20 || key[i] == 0x7f {
+			return false
+		}
 	}
 	return true
 }

@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -12,6 +13,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -108,7 +110,7 @@ func HTTPMiddleware(rawCfg IdempotencyConfig) func(http.Handler) http.Handler {
 				return
 			}
 			key := strings.TrimSpace(rawKey)
-			if key == "" || len(key) > defaultIdempotencyMaxKeyBytes {
+			if !isValidIdempotencyKey(key) {
 				http.Error(w, "invalid "+cfg.HeaderName+" header", http.StatusBadRequest)
 				return
 			}
@@ -128,7 +130,7 @@ func HTTPMiddleware(rawCfg IdempotencyConfig) func(http.Handler) http.Handler {
 			}
 
 			reqHash := hashRequest(r.URL.RawQuery, body)
-			scope := cfg.ScopeFunc(r)
+			scope := normalizeScope(cfg.ScopeFunc(r))
 			now := cfg.Clock.Now()
 
 			res, err := cfg.Store.Acquire(r.Context(), scope, key, reqHash, now, now.Add(cfg.LockDuration), now.Add(cfg.TTL))
@@ -140,6 +142,7 @@ func HTTPMiddleware(rawCfg IdempotencyConfig) func(http.Handler) http.Handler {
 					w.Header().Set("Retry-After", "1")
 					http.Error(w, err.Error(), http.StatusConflict)
 				default:
+					cfg.reportError(err)
 					http.Error(w, "failed to acquire idempotency lock", http.StatusInternalServerError)
 				}
 				return
@@ -179,9 +182,14 @@ func HTTPMiddleware(rawCfg IdempotencyConfig) func(http.Handler) http.Handler {
 			next.ServeHTTP(rec, r)
 			completed = true
 
+			if r.Context().Err() != nil && !rec.wroteHeader {
+				release()
+				return
+			}
+
 			status := rec.statusCode()
 			respBytes := rec.body.Bytes()
-			if status >= http.StatusInternalServerError || rec.overflowed || int64(len(respBytes)) > cfg.MaxResponseBodyBytes {
+			if status >= http.StatusInternalServerError || rec.overflowed || int64(len(respBytes)) > cfg.MaxResponseBodyBytes || hasSetCookieHeader(rec.headers) {
 				release()
 			} else {
 				compCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), defaultIdempotencyStoreTimeout)
@@ -197,6 +205,35 @@ func HTTPMiddleware(rawCfg IdempotencyConfig) func(http.Handler) http.Handler {
 			}
 		})
 	}
+}
+
+func isValidIdempotencyKey(key string) bool {
+	if key == "" || len(key) > defaultIdempotencyMaxKeyBytes || !utf8.ValidString(key) {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		if key[i] < 0x20 || key[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func hasSetCookieHeader(h http.Header) bool {
+	for k, vals := range h {
+		if http.CanonicalHeaderKey(k) == "Set-Cookie" && len(vals) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeScope(scope string) string {
+	if len(scope) <= defaultIdempotencyMaxKeyBytes && utf8.ValidString(scope) && !strings.ContainsRune(scope, 0) {
+		return scope
+	}
+	sum := sha256.Sum256([]byte(scope))
+	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
 func hashRequest(rawQuery string, body []byte) string {
@@ -262,6 +299,11 @@ func writeRecordedResponse(w http.ResponseWriter, rec *responseRecorder) {
 
 func copyHeaders(dst, src http.Header) {
 	for k, vals := range src {
+		ck := http.CanonicalHeaderKey(k)
+		if ck == "Vary" || ck == "Set-Cookie" {
+			dst[ck] = append(dst[ck], vals...)
+			continue
+		}
 		dst[k] = append([]string(nil), vals...)
 	}
 }
@@ -366,6 +408,30 @@ func (r *responseRecorder) Write(p []byte) (int, error) {
 		return r.w.Write(p)
 	}
 	return r.body.Write(p)
+}
+
+func (r *responseRecorder) Flush() {
+	if !r.overflowed {
+		r.overflowed = true
+		copyHeaders(r.w.Header(), r.headers)
+		r.w.WriteHeader(r.statusCode())
+		if r.body.Len() > 0 {
+			_, _ = r.w.Write(r.body.Bytes())
+			r.body = bytes.Buffer{}
+		}
+	}
+	if f, ok := r.w.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (r *responseRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	h, ok := r.w.(http.Hijacker)
+	if !ok {
+		return nil, nil, http.ErrNotSupported
+	}
+	r.overflowed = true
+	return h.Hijack()
 }
 
 func (r *responseRecorder) statusCode() int {

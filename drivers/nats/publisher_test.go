@@ -146,3 +146,62 @@ func TestPublishCustomSubjectFuncAndError(t *testing.T) {
 		t.Fatal("expected publish error to propagate")
 	}
 }
+
+func TestPublishValidatesSubjectAndSanitizesHeaders(t *testing.T) {
+	js := &fakeJetStream{}
+	pub, err := New(js)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	for _, badTopic := range []string{"", "a b", "a.*.b", "a.>", ".a", "a.", "a..b", "a\r\nb"} {
+		err := pub.Publish(context.Background(), core.Record{ID: "id-1", Topic: badTopic})
+		if !errors.Is(err, ErrInvalidSubject) {
+			t.Fatalf("topic %q: expected ErrInvalidSubject, got %v", badTopic, err)
+		}
+	}
+
+	rec := core.Record{
+		ID:    "id-safe",
+		Topic: "order.created",
+		Headers: map[string]string{
+			"traceparent":            "00-ok",
+			"Bad\r\nKey":             "injected",
+			"Bad:Key":                "injected",
+			HeaderOutboxAggregateKey: "spoofed-agg",
+			"Nats-Rollup":            "all",
+			"nats-msg-ttl":           "10s",
+		},
+	}
+	if err := pub.Publish(context.Background(), rec); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	h := js.lastMsg.Header
+	if h.Get("traceparent") != "00-ok" {
+		t.Fatalf("expected traceparent preserved, got %+v", h)
+	}
+	for _, forbidden := range []string{"Bad\r\nKey", "Bad:Key", HeaderOutboxAggregateKey, "Nats-Rollup", "nats-msg-ttl"} {
+		if _, exists := h[forbidden]; exists {
+			t.Fatalf("expected header %q to be stripped, got %+v", forbidden, h)
+		}
+	}
+
+	// Nil PublishOpt is ignored and non-ASCII header key is rejected.
+	pub2, err := New(js, WithPublishOpts(nil))
+	if err != nil {
+		t.Fatalf("New with nil opt: %v", err)
+	}
+	if err := pub2.Publish(context.Background(), core.Record{
+		ID:      "id-nonascii",
+		Topic:   "order.created",
+		Headers: map[string]string{"bad\x80key": "v", "good": "ok"},
+	}); err != nil {
+		t.Fatalf("Publish with nil opt: %v", err)
+	}
+	if _, exists := js.lastMsg.Header["bad\x80key"]; exists {
+		t.Fatalf("expected non-ASCII header key to be stripped")
+	}
+	if js.lastMsg.Header.Get("good") != "ok" {
+		t.Fatalf("expected good header preserved")
+	}
+}

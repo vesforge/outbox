@@ -191,13 +191,13 @@ func (s *IdempotencyStore) Complete(ctx context.Context, scope, key, lockToken s
 	if lockToken == "" {
 		return nil
 	}
-	headersJSON := []byte("{}")
+	headersJSON := "{}"
 	if len(headers) > 0 {
-		var err error
-		headersJSON, err = json.Marshal(headers)
+		b, err := json.Marshal(headers)
 		if err != nil {
 			return fmt.Errorf("postgres: marshal response headers: %w", err)
 		}
+		headersJSON = string(b)
 	}
 
 	query := fmt.Sprintf(`
@@ -240,11 +240,13 @@ func (s *IdempotencyStore) PruneIdempotency(ctx context.Context, expiredBefore t
 			FROM %s
 			WHERE expires_at < $1
 			LIMIT $2
+			FOR UPDATE SKIP LOCKED
 		)
 		DELETE FROM %s AS k
 		USING doomed
 		WHERE k.scope = doomed.scope
 		  AND k.idempotency_key = doomed.idempotency_key
+		  AND k.expires_at < $1
 	`, table, table)
 
 	res, err := s.store.db.ExecContext(ctx, query, expiredBefore.UTC(), limit)

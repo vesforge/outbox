@@ -59,11 +59,13 @@ func (i *InboxStore) PruneInbox(ctx context.Context, expiredBefore time.Time, li
 			FROM %s
 			WHERE expires_at < $1
 			LIMIT $2
+			FOR UPDATE SKIP LOCKED
 		)
 		DELETE FROM %s AS m
 		USING doomed
 		WHERE m.consumer_group = doomed.consumer_group
 		  AND m.message_id = doomed.message_id
+		  AND m.expires_at < $1
 	`, table, table)
 
 	res, err := i.store.db.ExecContext(ctx, query, expiredBefore.UTC(), limit)

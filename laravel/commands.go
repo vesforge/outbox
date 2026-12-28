@@ -57,6 +57,19 @@ func (cmd *relayCommand) Run(ctx context.Context, c *console.Console) error {
 	if cmd.cfg.BaseBackoff > 0 || cmd.cfg.MaxBackoff > 0 {
 		opts = append(opts, core.WithBackoff(cmd.cfg.BaseBackoff, cmd.cfg.MaxBackoff))
 	}
+	if cmd.cfg.Jitter != nil {
+		opts = append(opts, core.WithJitter(*cmd.cfg.Jitter))
+	}
+	if cmd.cfg.Logger != nil {
+		opts = append(opts, core.WithLogger(cmd.cfg.Logger))
+	}
+	if cmd.cfg.ErrorHandler != nil {
+		opts = append(opts, core.WithErrorHandler(cmd.cfg.ErrorHandler))
+	} else if cmd.cfg.Logger == nil {
+		opts = append(opts, core.WithErrorHandler(func(err error) {
+			c.Errorf("outbox relayer error: %v", err)
+		}))
+	}
 
 	relayer, err := core.NewRelayer(stores.Outbox(), cmd.cfg.Publisher, opts...)
 	if err != nil {

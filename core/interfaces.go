@@ -42,6 +42,14 @@ type OutboxStore interface {
 	PruneOutbox(ctx context.Context, publishedBefore time.Time, limit int) (int64, error)
 }
 
+// OutboxReleaseStore is an optional extension allowing Relayer to return
+// claimed-but-unattempted records to pending on graceful shutdown without burning attempts.
+// expectedLockedUntil fences the release so a stale worker sharing workerID cannot release
+// a newer lease.
+type OutboxReleaseStore interface {
+	ReleasePending(ctx context.Context, id, workerID string, expectedLockedUntil time.Time) error
+}
+
 // InboxStore tracks processed message IDs per consumer group.
 type InboxStore interface {
 	RecordIfAbsent(ctx context.Context, consumerGroup, messageID, topic string, processedAt, expiresAt time.Time) (bool, error)

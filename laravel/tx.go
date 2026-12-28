@@ -52,7 +52,7 @@ func safeResolveDB(ctx context.Context, connection string) (conn *db.DB, err err
 		}
 	}()
 	conn = resolveDB(ctx, connection)
-	if conn == nil {
+	if conn == nil || conn.Pool() == nil {
 		return nil, ErrDatabaseUnavailable
 	}
 	return conn, nil

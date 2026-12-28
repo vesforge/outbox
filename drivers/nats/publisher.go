@@ -26,6 +26,8 @@ var (
 	ErrNilJetStream = errors.New("nats: jetstream publisher is required")
 	// ErrEmptyMessageID is returned when Publish receives a record with an empty ID.
 	ErrEmptyMessageID = errors.New("nats: message id is required")
+	// ErrInvalidSubject is returned when the derived NATS subject is malformed or contains wildcards.
+	ErrInvalidSubject = errors.New("nats: invalid subject")
 )
 
 // JetStreamPublisher abstracts jetstream.JetStream's PublishMsg method.
@@ -56,7 +58,11 @@ func WithSubjectFunc(fn func(core.Record) string) Option {
 // Note: jetstream.WithMsgID is always forced to rec.ID so deduplication cannot be overridden.
 func WithPublishOpts(opts ...jetstream.PublishOpt) Option {
 	return func(p *Publisher) {
-		p.pubOpts = append(p.pubOpts, opts...)
+		for _, opt := range opts {
+			if opt != nil {
+				p.pubOpts = append(p.pubOpts, opt)
+			}
+		}
 	}
 }
 
@@ -96,6 +102,9 @@ func (p *Publisher) Publish(ctx context.Context, rec core.Record) error {
 	if p.subjectFunc != nil {
 		subject = p.subjectFunc(rec)
 	}
+	if err := validateSubject(subject); err != nil {
+		return err
+	}
 
 	canonMsgID := textproto.CanonicalMIMEHeaderKey(natsgo.MsgIdHdr)
 	canonTopic := textproto.CanonicalMIMEHeaderKey(HeaderOutboxTopic)
@@ -103,8 +112,11 @@ func (p *Publisher) Publish(ctx context.Context, rec core.Record) error {
 
 	headers := make(natsgo.Header, len(rec.Headers)+3)
 	for k, v := range rec.Headers {
+		if !isValidHeaderKey(k) {
+			continue
+		}
 		ck := textproto.CanonicalMIMEHeaderKey(k)
-		if ck == canonMsgID || ck == canonTopic || (rec.AggregateKey != "" && ck == canonAgg) {
+		if ck == canonMsgID || ck == canonTopic || ck == canonAgg || strings.HasPrefix(strings.ToLower(k), "nats-") {
 			continue
 		}
 		// Preserve exact header key casing (e.g., traceparent stays traceparent).
@@ -131,4 +143,33 @@ func (p *Publisher) Publish(ctx context.Context, rec core.Record) error {
 		return fmt.Errorf("nats: publish subject %q id %q: %w", subject, rec.ID, err)
 	}
 	return nil
+}
+
+func validateSubject(subject string) error {
+	if subject == "" {
+		return fmt.Errorf("%w: empty", ErrInvalidSubject)
+	}
+	if strings.HasPrefix(subject, ".") || strings.HasSuffix(subject, ".") || strings.Contains(subject, "..") {
+		return fmt.Errorf("%w: empty token in %q", ErrInvalidSubject, subject)
+	}
+	for i := 0; i < len(subject); i++ {
+		ch := subject[i]
+		if ch <= ' ' || ch == 0x7f || ch == '*' || ch == '>' {
+			return fmt.Errorf("%w: disallowed character in %q", ErrInvalidSubject, subject)
+		}
+	}
+	return nil
+}
+
+func isValidHeaderKey(key string) bool {
+	if key == "" {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		ch := key[i]
+		if ch <= ' ' || ch >= 0x7f || ch == ':' {
+			return false
+		}
+	}
+	return true
 }

@@ -33,11 +33,11 @@ func (o *OutboxStore) Insert(ctx context.Context, rec core.Record) error {
 
 	var lockedUntil any
 	if rec.LockedUntil != nil {
-		lockedUntil = rec.LockedUntil.UTC()
+		lockedUntil = rec.LockedUntil.UTC().Truncate(time.Microsecond)
 	}
 	var publishedAt any
 	if rec.PublishedAt != nil {
-		publishedAt = rec.PublishedAt.UTC()
+		publishedAt = rec.PublishedAt.UTC().Truncate(time.Microsecond)
 	}
 
 	query := fmt.Sprintf(`
@@ -57,14 +57,17 @@ func (o *OutboxStore) Insert(ctx context.Context, rec core.Record) error {
 		string(rec.Status),
 		rec.Attempts,
 		rec.MaxAttempts,
-		rec.AvailableAt.UTC(),
+		rec.AvailableAt.UTC().Truncate(time.Microsecond),
 		lockedUntil,
 		rec.LockedBy,
 		rec.LastError,
-		rec.CreatedAt.UTC(),
+		rec.CreatedAt.UTC().Truncate(time.Microsecond),
 		publishedAt,
 	)
 	if err != nil {
+		if isDuplicateKeyError(err) {
+			return fmt.Errorf("%w: %w", core.ErrDuplicateMessageID, err)
+		}
 		return fmt.Errorf("mysql: insert outbox message: %w", err)
 	}
 	return nil
@@ -73,6 +76,9 @@ func (o *OutboxStore) Insert(ctx context.Context, rec core.Record) error {
 // ClaimBatch atomically claims up to limit ready records inside a transaction using FOR UPDATE SKIP LOCKED.
 // It prioritizes ready pending rows first, then reclaims expired processing leases.
 func (o *OutboxStore) ClaimBatch(ctx context.Context, workerID string, limit int, leaseDuration time.Duration, now time.Time) ([]core.Record, error) {
+	if workerID == "" {
+		return nil, core.ErrEmptyWorkerID
+	}
 	if limit <= 0 {
 		return nil, nil
 	}
@@ -85,8 +91,8 @@ func (o *OutboxStore) ClaimBatch(ctx context.Context, workerID string, limit int
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	nowUTC := now.UTC()
-	leaseEnd := nowUTC.Add(leaseDuration)
+	nowUTC := now.UTC().Truncate(time.Microsecond)
+	leaseEnd := nowUTC.Add(leaseDuration).Truncate(time.Microsecond)
 	table := o.store.tableName("outbox_messages")
 
 	pendingQuery := fmt.Sprintf(`
@@ -209,7 +215,7 @@ func (o *OutboxStore) MarkPublished(ctx context.Context, id, workerID string, pu
 		WHERE id = ? AND status = 'processing' AND locked_by = ?
 	`, o.store.tableName("outbox_messages"))
 
-	if _, err := o.store.db.ExecContext(ctx, query, publishedAt.UTC(), id, workerID); err != nil {
+	if _, err := o.store.db.ExecContext(ctx, query, publishedAt.UTC().Truncate(time.Microsecond), id, workerID); err != nil {
 		return fmt.Errorf("mysql: mark published: %w", err)
 	}
 	return nil
@@ -245,8 +251,29 @@ func (o *OutboxStore) MarkFailed(ctx context.Context, id, workerID, errMsg strin
 		    available_at = ?
 		WHERE id = ? AND status = 'processing' AND locked_by = ?
 	`, table)
-	if _, err := o.store.db.ExecContext(ctx, query, errMsg, nextAvailableAt.UTC(), id, workerID); err != nil {
+	if _, err := o.store.db.ExecContext(ctx, query, errMsg, nextAvailableAt.UTC().Truncate(time.Microsecond), id, workerID); err != nil {
 		return fmt.Errorf("mysql: mark failed for retry: %w", err)
+	}
+	return nil
+}
+
+// ReleasePending returns a claimed-but-unattempted record to pending without burning an attempt.
+// It preserves available_at and fences the release on expectedLockedUntil.
+func (o *OutboxStore) ReleasePending(ctx context.Context, id, workerID string, expectedLockedUntil time.Time) error {
+	if workerID == "" {
+		return core.ErrEmptyWorkerID
+	}
+	query := fmt.Sprintf(`
+		UPDATE %s
+		SET status = 'pending',
+		    attempts = GREATEST(attempts - 1, 0),
+		    locked_by = '',
+		    locked_until = NULL
+		WHERE id = ? AND status = 'processing' AND locked_by = ? AND locked_until = ?
+	`, o.store.tableName("outbox_messages"))
+
+	if _, err := o.store.db.ExecContext(ctx, query, id, workerID, expectedLockedUntil.UTC().Truncate(time.Microsecond)); err != nil {
+		return fmt.Errorf("mysql: release pending: %w", err)
 	}
 	return nil
 }
@@ -256,17 +283,79 @@ func (o *OutboxStore) PruneOutbox(ctx context.Context, publishedBefore time.Time
 	if limit <= 0 {
 		limit = core.DefaultPruneLimit
 	}
-	query := fmt.Sprintf(`
-		DELETE FROM %s
+	table := o.store.tableName("outbox_messages")
+	cutoff := publishedBefore.UTC()
+	selectQuery := fmt.Sprintf(`
+		SELECT id
+		FROM %s
 		WHERE status = 'published' AND published_at < ?
+		ORDER BY published_at ASC, id ASC
 		LIMIT ?
-	`, o.store.tableName("outbox_messages"))
+		FOR UPDATE SKIP LOCKED
+	`, table)
 
-	res, err := o.store.db.ExecContext(ctx, query, publishedBefore.UTC(), limit)
-	if err != nil {
-		return 0, fmt.Errorf("mysql: prune outbox messages: %w", err)
-	}
-	return res.RowsAffected()
+	var deleted int64
+	err := retryDeadlock(ctx, func() error {
+		tx, err := o.store.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+		if err != nil {
+			return fmt.Errorf("mysql: begin prune outbox tx: %w", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		rows, err := tx.QueryContext(ctx, selectQuery, cutoff, limit)
+		if err != nil {
+			return fmt.Errorf("mysql: select outbox rows to prune: %w", err)
+		}
+		var ids []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("mysql: scan outbox id to prune: %w", err)
+			}
+			ids = append(ids, id)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("mysql: iterate outbox ids to prune: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("mysql: close outbox prune rows: %w", err)
+		}
+		if len(ids) == 0 {
+			return tx.Commit()
+		}
+
+		placeholders := make([]string, len(ids))
+		args := make([]any, 0, len(ids)+1)
+		for i, id := range ids {
+			placeholders[i] = "?"
+			args = append(args, id)
+		}
+		args = append(args, cutoff)
+
+		delQuery := fmt.Sprintf(`
+			DELETE FROM %s
+			WHERE id IN (%s)
+			  AND status = 'published'
+			  AND published_at < ?
+		`, table, strings.Join(placeholders, ", "))
+
+		res, err := tx.ExecContext(ctx, delQuery, args...)
+		if err != nil {
+			return fmt.Errorf("mysql: prune outbox messages: %w", err)
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("mysql: prune outbox rows affected: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("mysql: commit prune outbox tx: %w", err)
+		}
+		deleted = affected
+		return nil
+	})
+	return deleted, err
 }
 
 func scanRecord(rows *sql.Rows) (core.Record, error) {

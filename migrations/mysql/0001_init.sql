@@ -16,7 +16,7 @@ CREATE TABLE IF NOT EXISTS outbox_messages (
     INDEX idx_outbox_messages_poll (status, available_at, id),
     INDEX idx_outbox_messages_lease (status, locked_until, id),
     INDEX idx_outbox_messages_published_at (status, published_at)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE TABLE IF NOT EXISTS inbox_messages (
     consumer_group VARCHAR(255) NOT NULL,
@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS inbox_messages (
     expires_at     DATETIME(6) NOT NULL,
     PRIMARY KEY (consumer_group, message_id),
     INDEX idx_inbox_messages_expires_at (expires_at)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE TABLE IF NOT EXISTS idempotency_keys (
     scope            VARCHAR(255) NOT NULL,
@@ -41,4 +41,4 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
     expires_at       DATETIME(6) NOT NULL,
     PRIMARY KEY (scope, idempotency_key),
     INDEX idx_idempotency_keys_expires_at (expires_at)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;

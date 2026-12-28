@@ -2,6 +2,7 @@ package outbox
 
 import (
 	"context"
+	"log/slog"
 	"time"
 
 	laravel "go.laravel.com"
@@ -46,6 +47,15 @@ type Config struct {
 	// MaxBackoff caps exponential backoff delays.
 	MaxBackoff time.Duration
 
+	// Jitter optionally overrides the symmetric backoff jitter fraction in [0, 1].
+	Jitter *float64
+
+	// ErrorHandler optionally receives relayer poll/mark errors during outbox:relay.
+	ErrorHandler func(error)
+
+	// Logger optionally logs relayer errors when ErrorHandler is nil.
+	Logger *slog.Logger
+
 	// PruneAfter sets the retention age used by outbox:prune for published outbox rows (default: 7 days).
 	PruneAfter time.Duration
 }
@@ -54,12 +64,13 @@ var _ laravel.Package = (*Package)(nil)
 
 // Package integrates vesforge/outbox with a Laravel Go application.
 type Package struct {
-	cfg Config
+	cfg   Config
+	idGen *core.IDGenerator
 }
 
 // New creates a Laravel Go Package ready to register in laravel.Options.Packages.
 func New(cfg Config) *Package {
-	return &Package{cfg: cfg}
+	return &Package{cfg: cfg, idGen: core.NewIDGenerator()}
 }
 
 // Register validates schema/prefix identifiers and wires embedded schema migrations
@@ -94,7 +105,12 @@ func (p *Package) Publish(ctx context.Context, msg core.Message, opts ...core.Ou
 	if err != nil {
 		return "", err
 	}
-	ob, err := core.NewOutbox(stores.Outbox(), opts...)
+	allOpts := make([]core.OutboxOption, 0, len(opts)+1)
+	if p.idGen != nil {
+		allOpts = append(allOpts, core.WithOutboxIDGenerator(p.idGen))
+	}
+	allOpts = append(allOpts, opts...)
+	ob, err := core.NewOutbox(stores.Outbox(), allOpts...)
 	if err != nil {
 		return "", err
 	}

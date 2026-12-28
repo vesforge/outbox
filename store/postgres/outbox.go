@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -65,20 +66,59 @@ func (o *OutboxStore) Insert(ctx context.Context, rec core.Record) error {
 		publishedAt,
 	)
 	if err != nil {
+		if isUniqueViolation(err) {
+			return fmt.Errorf("%w: %w", core.ErrDuplicateMessageID, err)
+		}
 		return fmt.Errorf("postgres: insert outbox message: %w", err)
 	}
 	return nil
 }
 
+func isUniqueViolation(err error) bool {
+	if err == nil {
+		return false
+	}
+	return isUniqueViolationWalk(err)
+}
+
+func isUniqueViolationWalk(err error) bool {
+	if err == nil {
+		return false
+	}
+	if sc, ok := err.(interface{ SQLState() string }); ok {
+		return sc.SQLState() == "23505"
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, sub := range multi.Unwrap() {
+			if isUniqueViolationWalk(sub) {
+				return true
+			}
+		}
+		return false
+	}
+	if next := errors.Unwrap(err); next != nil {
+		if isUniqueViolationWalk(next) {
+			return true
+		}
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "SQLSTATE 23505") ||
+		strings.Contains(msg, "(23505)") ||
+		strings.Contains(msg, "duplicate key value violates unique constraint")
+}
+
 // ClaimBatch atomically claims up to limit ready records using FOR UPDATE SKIP LOCKED.
 // It prioritizes ready pending rows first, then reclaims expired processing leases.
 func (o *OutboxStore) ClaimBatch(ctx context.Context, workerID string, limit int, leaseDuration time.Duration, now time.Time) ([]core.Record, error) {
+	if workerID == "" {
+		return nil, core.ErrEmptyWorkerID
+	}
 	if limit <= 0 {
 		return nil, nil
 	}
 
-	nowUTC := now.UTC()
-	leaseEnd := nowUTC.Add(leaseDuration)
+	nowUTC := now.UTC().Truncate(time.Microsecond)
+	leaseEnd := nowUTC.Add(leaseDuration).Truncate(time.Microsecond)
 	table := o.store.tableName("outbox_messages")
 
 	tx, err := o.store.db.BeginTx(ctx, nil)
@@ -243,6 +283,27 @@ func (o *OutboxStore) MarkFailed(ctx context.Context, id, workerID, errMsg strin
 	return nil
 }
 
+// ReleasePending returns a claimed-but-unattempted record to pending without burning an attempt.
+// It preserves available_at and fences the release on expectedLockedUntil.
+func (o *OutboxStore) ReleasePending(ctx context.Context, id, workerID string, expectedLockedUntil time.Time) error {
+	if workerID == "" {
+		return core.ErrEmptyWorkerID
+	}
+	query := fmt.Sprintf(`
+		UPDATE %s
+		SET status = 'pending',
+		    attempts = GREATEST(attempts - 1, 0),
+		    locked_by = '',
+		    locked_until = NULL
+		WHERE id = $1 AND status = 'processing' AND locked_by = $2 AND locked_until = $3
+	`, o.store.tableName("outbox_messages"))
+
+	if _, err := o.store.db.ExecContext(ctx, query, id, workerID, expectedLockedUntil.UTC().Truncate(time.Microsecond)); err != nil {
+		return fmt.Errorf("postgres: release pending: %w", err)
+	}
+	return nil
+}
+
 // PruneOutbox deletes up to limit published records older than publishedBefore.
 func (o *OutboxStore) PruneOutbox(ctx context.Context, publishedBefore time.Time, limit int) (int64, error) {
 	if limit <= 0 {
@@ -255,10 +316,13 @@ func (o *OutboxStore) PruneOutbox(ctx context.Context, publishedBefore time.Time
 			FROM %s
 			WHERE status = 'published' AND published_at < $1
 			LIMIT $2
+			FOR UPDATE SKIP LOCKED
 		)
 		DELETE FROM %s AS m
 		USING doomed
 		WHERE m.id = doomed.id
+		  AND m.status = 'published'
+		  AND m.published_at < $1
 	`, table, table)
 
 	res, err := o.store.db.ExecContext(ctx, query, publishedBefore.UTC(), limit)
@@ -312,9 +376,13 @@ func scanRecord(rows *sql.Rows) (core.Record, error) {
 	return rec, nil
 }
 
-func marshalHeaders(h map[string]string) ([]byte, error) {
+func marshalHeaders(h map[string]string) (string, error) {
 	if len(h) == 0 {
-		return []byte("{}"), nil
+		return "{}", nil
 	}
-	return json.Marshal(h)
+	b, err := json.Marshal(h)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
 }

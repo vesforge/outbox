@@ -13,17 +13,19 @@ import (
 	randv2 "math/rand/v2"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
-	defaultMaxAttempts   = 5
-	defaultBatchSize     = 50
-	defaultPollInterval  = time.Second
-	defaultLeaseDuration = 30 * time.Second
-	defaultBaseBackoff   = 2 * time.Second
-	defaultMaxBackoff    = 5 * time.Minute
-	defaultJitter        = 0.2
-	defaultMarkTimeout   = 5 * time.Second
+	defaultMaxAttempts     = 5
+	defaultBatchSize       = 50
+	defaultPollInterval    = time.Second
+	defaultLeaseDuration   = 30 * time.Second
+	defaultBaseBackoff     = 2 * time.Second
+	defaultMaxBackoff      = 5 * time.Minute
+	defaultJitter          = 0.2
+	defaultMarkTimeout     = 5 * time.Second
+	maxOutboxLastErrorSize = 60000
 )
 
 // OutboxOption configures an Outbox producer.
@@ -47,12 +49,32 @@ func WithDefaultMaxAttempts(n int) OutboxOption {
 	}
 }
 
+// IDGenerator generates time-ordered unique message identifiers safely across goroutines.
+type IDGenerator struct {
+	gen monotonicIDGen
+}
+
+// NewIDGenerator returns a new IDGenerator with an independent sub-millisecond counter.
+func NewIDGenerator() *IDGenerator {
+	return &IDGenerator{}
+}
+
+// WithOutboxIDGenerator configures a shared IDGenerator across Outbox instances
+// so bursts within the same millisecond remain strictly monotonic.
+func WithOutboxIDGenerator(g *IDGenerator) OutboxOption {
+	return func(o *Outbox) {
+		if g != nil {
+			o.idGen = g
+		}
+	}
+}
+
 // Outbox writes outbound messages into an OutboxStore.
 type Outbox struct {
 	store              OutboxStore
 	clock              Clock
 	defaultMaxAttempts int
-	idGen              monotonicIDGen
+	idGen              *IDGenerator
 }
 
 // NewOutbox constructs an Outbox producer.
@@ -64,6 +86,7 @@ func NewOutbox(store OutboxStore, opts ...OutboxOption) (*Outbox, error) {
 		store:              store,
 		clock:              RealClock{},
 		defaultMaxAttempts: defaultMaxAttempts,
+		idGen:              NewIDGenerator(),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -83,7 +106,7 @@ func (o *Outbox) Publish(ctx context.Context, msg Message) (string, error) {
 	id := msg.ID
 	if id == "" {
 		var err error
-		id, err = o.idGen.next(now)
+		id, err = o.idGen.gen.next(now)
 		if err != nil {
 			return "", fmt.Errorf("outbox: generate id: %w", err)
 		}
@@ -201,6 +224,10 @@ func WithLogger(logger *slog.Logger) RelayerOption {
 // A value of 0 disables jitter; the default is 0.2 (+/-20%).
 func WithJitter(fraction float64) RelayerOption {
 	return func(r *Relayer) {
+		if math.IsNaN(fraction) || math.IsInf(fraction, 0) {
+			r.jitter = 0
+			return
+		}
 		if fraction < 0 {
 			fraction = 0
 		}
@@ -273,9 +300,14 @@ func (r *Relayer) PollOnce(ctx context.Context) (int, error) {
 
 	var errs []error
 	processed := 0
-	for _, rec := range records {
+	for i, rec := range records {
 		if err := ctx.Err(); err != nil {
 			errs = append(errs, err)
+			r.releaseUnattempted(ctx, records[i:], &errs)
+			break
+		}
+		if rec.LockedUntil != nil && !r.clock.Now().Before(*rec.LockedUntil) {
+			r.releaseUnattempted(ctx, records[i:], &errs)
 			break
 		}
 		processed++
@@ -291,15 +323,17 @@ func (r *Relayer) PollOnce(ctx context.Context) (int, error) {
 		}
 
 		if pubErr := r.safePublish(ctx, rec); pubErr != nil {
-			// Leave the record leased for recovery instead of dead-lettering during shutdown.
+			// Leave the in-flight record leased for recovery; release unattempted records immediately.
 			if ctx.Err() != nil && (errors.Is(pubErr, context.Canceled) || errors.Is(pubErr, context.DeadlineExceeded)) {
 				errs = append(errs, pubErr)
+				r.releaseUnattempted(ctx, records[i+1:], &errs)
 				break
 			}
 			dead := rec.MaxAttempts > 0 && rec.Attempts >= rec.MaxAttempts
 			nextAt := r.clock.Now().Add(r.backoffDuration(rec.Attempts))
+			errMsg := truncateUTF8(pubErr.Error(), maxOutboxLastErrorSize)
 			markCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultMarkTimeout)
-			markErr := r.store.MarkFailed(markCtx, rec.ID, r.workerID, pubErr.Error(), nextAt, dead)
+			markErr := r.store.MarkFailed(markCtx, rec.ID, r.workerID, errMsg, nextAt, dead)
 			cancel()
 			if markErr != nil {
 				errs = append(errs, markErr)
@@ -316,6 +350,34 @@ func (r *Relayer) PollOnce(ctx context.Context) (int, error) {
 	}
 
 	return processed, errors.Join(errs...)
+}
+
+func (r *Relayer) releaseUnattempted(ctx context.Context, records []Record, errs *[]error) {
+	releaser, ok := r.store.(OutboxReleaseStore)
+	if !ok || len(records) == 0 {
+		return
+	}
+	relCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultMarkTimeout)
+	defer cancel()
+	for _, rec := range records {
+		if rec.LockedUntil == nil {
+			continue
+		}
+		if err := releaser.ReleasePending(relCtx, rec.ID, r.workerID, *rec.LockedUntil); err != nil {
+			*errs = append(*errs, err)
+		}
+	}
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end]
 }
 
 func (r *Relayer) safePublish(ctx context.Context, rec Record) (err error) {
@@ -400,14 +462,14 @@ func (r *Relayer) backoffDuration(attempts int) time.Duration {
 	}
 	// Symmetric jitter in [1-jitter, 1+jitter], capped at maxBackoff.
 	factor := 1 + (randv2.Float64()*2-1)*r.jitter
-	jittered := time.Duration(float64(base) * factor)
-	if jittered > r.maxBackoff {
+	scaled := float64(base) * factor
+	if math.IsNaN(scaled) || math.IsInf(scaled, 1) || scaled >= float64(r.maxBackoff) {
 		return r.maxBackoff
 	}
-	if jittered < 0 {
+	if scaled < 0 {
 		return 0
 	}
-	return jittered
+	return time.Duration(scaled)
 }
 
 // monotonicIDGen generates 32-hex-char time-ordered identifiers (UUIDv7-style layout)

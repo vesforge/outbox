@@ -191,6 +191,12 @@ func TestOutboxInsertClaimSplitAndGuards(t *testing.T) {
 	var claimCalls int
 	state := &mockDBState{
 		queryFn: func(query string, args []driver.NamedValue, inTx bool) (driver.Rows, error) {
+			if strings.Contains(query, "SELECT id\n") || strings.Contains(query, "status = 'published' AND published_at < ?") {
+				if !inTx {
+					t.Fatal("expected PruneOutbox SELECT to run inside transaction")
+				}
+				return &mockRows{cols: []string{"id"}}, nil
+			}
 			claimCalls++
 			if !inTx {
 				t.Fatal("expected ClaimBatch SELECT to run inside transaction")
@@ -314,48 +320,61 @@ func TestOutboxInsertClaimSplitAndGuards(t *testing.T) {
 	}
 }
 
+type mockResult struct {
+	lastID   int64
+	affected int64
+}
+
+func (r mockResult) LastInsertId() (int64, error) { return r.lastID, nil }
+func (r mockResult) RowsAffected() (int64, error) { return r.affected, nil }
+
 func TestInboxRecordIfAbsentDuplicateKeyAndReclaim(t *testing.T) {
-	calls := 0
+	now := time.Now().UTC()
+	insertCalls := 0
 	state := &mockDBState{
-		execFn: func(query string, args []driver.NamedValue, _ bool) (driver.Result, error) {
+		execFn: func(query string, _ []driver.NamedValue, _ bool) (driver.Result, error) {
 			if strings.Contains(query, "INSERT IGNORE") {
 				t.Fatalf("must not use INSERT IGNORE: %s", query)
 			}
-			if strings.Contains(query, "ON DUPLICATE KEY UPDATE") {
-				if strings.Contains(strings.ToUpper(query), "VALUES(TOPIC)") ||
-					strings.Contains(strings.ToUpper(query), "VALUES(PROCESSED_AT)") ||
-					strings.Contains(strings.ToUpper(query), "VALUES(EXPIRES_AT)") {
-					t.Fatalf("must not use deprecated VALUES(col) syntax: %s", query)
+			switch {
+			case strings.Contains(query, "ON DUPLICATE KEY UPDATE"):
+				if !strings.Contains(query, "LAST_INSERT_ID(1)") || !strings.Contains(query, "LAST_INSERT_ID(2)") {
+					t.Fatalf("expected LAST_INSERT_ID discriminator in query: %s", query)
 				}
-				topicIdx := strings.Index(query, "topic = IF(expires_at <= ?, ?, topic)")
-				procIdx := strings.Index(query, "processed_at = IF(expires_at <= ?, ?, processed_at)")
-				expIdx := strings.Index(query, "expires_at = IF(expires_at <= ?, ?, expires_at)")
-				if topicIdx < 0 || procIdx < 0 || expIdx < 0 || topicIdx >= expIdx || procIdx >= expIdx {
-					t.Fatalf("expected expires_at assignment last in ON DUPLICATE KEY UPDATE: %s", query)
-				}
-				if len(args) != 11 {
-					t.Fatalf("expected 11 bound args, got %d", len(args))
-				}
-				calls++
-				switch calls {
+				insertCalls++
+				switch insertCalls {
 				case 1:
-					return driver.RowsAffected(1), nil // fresh insert
+					return mockResult{lastID: 0, affected: 1}, nil // fresh insert
 				case 2:
-					return driver.RowsAffected(0), nil // active duplicate
+					return mockResult{lastID: 2, affected: 1}, nil // active duplicate (even under clientFoundRows=true)
 				case 3:
-					return driver.RowsAffected(2), nil // expired reclaim
+					return mockResult{lastID: 1, affected: 2}, nil // reclaimed expired row
 				default:
 					return nil, errors.New("Error 1364: Field doesn't have a default value")
 				}
+			case strings.Contains(query, "DELETE FROM"):
+				return driver.RowsAffected(2), nil
+			default:
+				return driver.RowsAffected(0), nil
 			}
-			return driver.RowsAffected(2), nil
+		},
+		queryFn: func(query string, _ []driver.NamedValue, inTx bool) (driver.Rows, error) {
+			if strings.Contains(query, "SELECT consumer_group, message_id") {
+				if !inTx || !strings.Contains(query, "FOR UPDATE SKIP LOCKED") {
+					t.Fatalf("expected PruneInbox SELECT ... FOR UPDATE SKIP LOCKED in tx, got inTx=%v query=%s", inTx, query)
+				}
+				return &mockRows{
+					cols: []string{"consumer_group", "message_id"},
+					data: [][]driver.Value{{"billing", "m-1"}, {"billing", "m-2"}},
+				}, nil
+			}
+			return &mockRows{cols: []string{"consumer_group", "message_id"}}, nil
 		},
 	}
 
 	db := newMockSQLDB(t, state)
 	store, _ := New(db)
 	in := store.Inbox()
-	now := time.Now().UTC()
 
 	inserted, err := in.RecordIfAbsent(context.Background(), "billing", "m-1", "order.paid", now, now.Add(time.Hour))
 	if err != nil || !inserted {
@@ -459,7 +478,10 @@ func TestIdempotencyAcquireLifecycleAndFencing(t *testing.T) {
 					}
 					return driver.RowsAffected(1), nil
 				},
-				queryFn: func(_ string, _ []driver.NamedValue, _ bool) (driver.Rows, error) {
+				queryFn: func(query string, _ []driver.NamedValue, _ bool) (driver.Rows, error) {
+					if strings.Contains(query, "SELECT scope, idempotency_key") {
+						return &mockRows{cols: []string{"scope", "idempotency_key"}}, nil
+					}
 					return &mockRows{
 						cols: []string{"request_hash", "status", "response_status", "response_headers", "response_body", "locked_until", "expires_at"},
 						data: [][]driver.Value{tc.existingRow},

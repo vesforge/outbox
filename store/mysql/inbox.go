@@ -2,7 +2,9 @@ package mysql
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/vesforge/outbox/core"
@@ -15,52 +17,57 @@ type InboxStore struct {
 	store *Store
 }
 
-// RecordIfAbsent inserts (consumerGroup, messageID) using an active transaction from ctx when present,
-// or atomically reclaims an existing row whose expires_at <= processedAt in a single statement.
-// Using ON DUPLICATE KEY UPDATE avoids the InnoDB S->X lock upgrade deadlock (Error 1213) that can
-// occur with a separate INSERT followed by UPDATE.
-//
-// Bound parameters are used instead of the deprecated VALUES(col) syntax. The expires_at assignment
-// is kept last so MySQL's left-to-right SET evaluation compares against the previous expires_at value.
-//
-// Assumes the default clientFoundRows=false behavior (go-sql-driver/mysql default), where
-// RowsAffected returns 1 for a fresh insert, 2 for an expired reclaim, and 0 for an active duplicate.
+// RecordIfAbsent atomically inserts (consumerGroup, messageID) or reclaims an expired row
+// in a single statement so InnoDB acquires an X-lock directly on duplicate keys without
+// S->X lock upgrades. LAST_INSERT_ID distinguishes fresh (0), reclaimed (1), and duplicate (2)
+// under both clientFoundRows=false and clientFoundRows=true.
 func (i *InboxStore) RecordIfAbsent(ctx context.Context, consumerGroup, messageID, topic string, processedAt, expiresAt time.Time) (bool, error) {
 	table := i.store.tableName("inbox_messages")
-	processedUTC := processedAt.UTC()
-	expiresUTC := expiresAt.UTC()
+	processedUTC := processedAt.UTC().Truncate(time.Microsecond)
+	expiresUTC := expiresAt.UTC().Truncate(time.Microsecond)
 	exec := i.store.txOrDB(ctx)
 
 	query := fmt.Sprintf(`
 		INSERT INTO %s (consumer_group, message_id, topic, processed_at, expires_at)
 		VALUES (?, ?, ?, ?, ?)
 		ON DUPLICATE KEY UPDATE
-			topic = IF(expires_at <= ?, ?, topic),
+			topic        = IF(expires_at <= ?, ?, topic),
 			processed_at = IF(expires_at <= ?, ?, processed_at),
-			expires_at = IF(expires_at <= ?, ?, expires_at)
+			expires_at   = IF(expires_at <= ?, IF(LAST_INSERT_ID(1), ?, ?), IF(LAST_INSERT_ID(2), expires_at, expires_at))
 	`, table)
 
-	res, err := exec.ExecContext(ctx, query,
-		consumerGroup,
-		messageID,
-		topic,
-		processedUTC,
-		expiresUTC,
-		processedUTC,
-		topic,
-		processedUTC,
-		processedUTC,
-		processedUTC,
-		expiresUTC,
-	)
-	if err != nil {
-		return false, fmt.Errorf("mysql: record inbox message: %w", err)
+	args := []any{
+		consumerGroup, messageID, topic, processedUTC, expiresUTC,
+		processedUTC, topic,
+		processedUTC, processedUTC,
+		processedUTC, expiresUTC, expiresUTC,
 	}
-	affected, err := res.RowsAffected()
-	if err != nil {
-		return false, fmt.Errorf("mysql: inbox rows affected: %w", err)
+
+	var inserted bool
+	run := func() error {
+		res, err := exec.ExecContext(ctx, query, args...)
+		if err != nil {
+			return fmt.Errorf("mysql: record inbox message: %w", err)
+		}
+		lastID, err := res.LastInsertId()
+		if err != nil {
+			return fmt.Errorf("mysql: inbox last insert id: %w", err)
+		}
+		// 0 = fresh insert, 1 = expired row reclaimed, 2 = active duplicate.
+		inserted = lastID != 2
+		return nil
 	}
-	return affected > 0, nil
+
+	var err error
+	if exec == i.store.db {
+		err = retryDeadlock(ctx, run)
+	} else {
+		err = run()
+	}
+	if err != nil {
+		return false, err
+	}
+	return inserted, nil
 }
 
 // PruneInbox deletes up to limit expired inbox records older than expiredBefore.
@@ -68,15 +75,80 @@ func (i *InboxStore) PruneInbox(ctx context.Context, expiredBefore time.Time, li
 	if limit <= 0 {
 		limit = core.DefaultPruneLimit
 	}
-	query := fmt.Sprintf(`
-		DELETE FROM %s
+	table := i.store.tableName("inbox_messages")
+	cutoff := expiredBefore.UTC()
+	selectQuery := fmt.Sprintf(`
+		SELECT consumer_group, message_id
+		FROM %s
 		WHERE expires_at < ?
+		ORDER BY expires_at ASC, consumer_group ASC, message_id ASC
 		LIMIT ?
-	`, i.store.tableName("inbox_messages"))
+		FOR UPDATE SKIP LOCKED
+	`, table)
 
-	res, err := i.store.db.ExecContext(ctx, query, expiredBefore.UTC(), limit)
-	if err != nil {
-		return 0, fmt.Errorf("mysql: prune inbox messages: %w", err)
-	}
-	return res.RowsAffected()
+	var deleted int64
+	err := retryDeadlock(ctx, func() error {
+		tx, err := i.store.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+		if err != nil {
+			return fmt.Errorf("mysql: begin prune inbox tx: %w", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		rows, err := tx.QueryContext(ctx, selectQuery, cutoff, limit)
+		if err != nil {
+			return fmt.Errorf("mysql: select inbox rows to prune: %w", err)
+		}
+		type inboxKey struct {
+			group string
+			msgID string
+		}
+		var keys []inboxKey
+		for rows.Next() {
+			var k inboxKey
+			if err := rows.Scan(&k.group, &k.msgID); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("mysql: scan inbox row to prune: %w", err)
+			}
+			keys = append(keys, k)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("mysql: iterate inbox rows to prune: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("mysql: close inbox prune rows: %w", err)
+		}
+		if len(keys) == 0 {
+			return tx.Commit()
+		}
+
+		placeholders := make([]string, len(keys))
+		args := make([]any, 0, len(keys)*2+1)
+		for idx, k := range keys {
+			placeholders[idx] = "(?, ?)"
+			args = append(args, k.group, k.msgID)
+		}
+		args = append(args, cutoff)
+
+		delQuery := fmt.Sprintf(`
+			DELETE FROM %s
+			WHERE (consumer_group, message_id) IN (%s)
+			  AND expires_at < ?
+		`, table, strings.Join(placeholders, ", "))
+
+		res, err := tx.ExecContext(ctx, delQuery, args...)
+		if err != nil {
+			return fmt.Errorf("mysql: prune inbox messages: %w", err)
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("mysql: prune inbox rows affected: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("mysql: commit prune inbox tx: %w", err)
+		}
+		deleted = affected
+		return nil
+	})
+	return deleted, err
 }

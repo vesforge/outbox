@@ -190,28 +190,6 @@ func (s *IdempotencyStore) acquireAttempt(ctx context.Context, table, scope, key
 	return core.AcquireResult{Acquired: false, Entry: entry}, core.ErrIdempotencyConflict
 }
 
-func isDeadlockError(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := err.Error()
-	return strings.Contains(msg, "1213") || strings.Contains(msg, "Deadlock")
-}
-
-func sleepWithContext(ctx context.Context, d time.Duration) error {
-	if d <= 0 {
-		return ctx.Err()
-	}
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
-}
-
 // Complete stores the final HTTP response for an acquired idempotency key matching lockToken.
 func (s *IdempotencyStore) Complete(ctx context.Context, scope, key, lockToken string, status int, headers http.Header, body []byte, expiresAt time.Time) error {
 	if lockToken == "" {
@@ -259,15 +237,80 @@ func (s *IdempotencyStore) PruneIdempotency(ctx context.Context, expiredBefore t
 	if limit <= 0 {
 		limit = core.DefaultPruneLimit
 	}
-	query := fmt.Sprintf(`
-		DELETE FROM %s
+	table := s.store.tableName("idempotency_keys")
+	cutoff := expiredBefore.UTC()
+	selectQuery := fmt.Sprintf(`
+		SELECT scope, idempotency_key
+		FROM %s
 		WHERE expires_at < ?
+		ORDER BY expires_at ASC, scope ASC, idempotency_key ASC
 		LIMIT ?
-	`, s.store.tableName("idempotency_keys"))
+		FOR UPDATE SKIP LOCKED
+	`, table)
 
-	res, err := s.store.db.ExecContext(ctx, query, expiredBefore.UTC(), limit)
-	if err != nil {
-		return 0, fmt.Errorf("mysql: prune idempotency keys: %w", err)
-	}
-	return res.RowsAffected()
+	var deleted int64
+	err := retryDeadlock(ctx, func() error {
+		tx, err := s.store.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+		if err != nil {
+			return fmt.Errorf("mysql: begin prune idempotency tx: %w", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		rows, err := tx.QueryContext(ctx, selectQuery, cutoff, limit)
+		if err != nil {
+			return fmt.Errorf("mysql: select idempotency rows to prune: %w", err)
+		}
+		type idemKey struct {
+			scope string
+			key   string
+		}
+		var keys []idemKey
+		for rows.Next() {
+			var k idemKey
+			if err := rows.Scan(&k.scope, &k.key); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("mysql: scan idempotency row to prune: %w", err)
+			}
+			keys = append(keys, k)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("mysql: iterate idempotency rows to prune: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("mysql: close idempotency prune rows: %w", err)
+		}
+		if len(keys) == 0 {
+			return tx.Commit()
+		}
+
+		placeholders := make([]string, len(keys))
+		args := make([]any, 0, len(keys)*2+1)
+		for idx, k := range keys {
+			placeholders[idx] = "(?, ?)"
+			args = append(args, k.scope, k.key)
+		}
+		args = append(args, cutoff)
+
+		delQuery := fmt.Sprintf(`
+			DELETE FROM %s
+			WHERE (scope, idempotency_key) IN (%s)
+			  AND expires_at < ?
+		`, table, strings.Join(placeholders, ", "))
+
+		res, err := tx.ExecContext(ctx, delQuery, args...)
+		if err != nil {
+			return fmt.Errorf("mysql: prune idempotency keys: %w", err)
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("mysql: prune idempotency rows affected: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("mysql: commit prune idempotency tx: %w", err)
+		}
+		deleted = affected
+		return nil
+	})
+	return deleted, err
 }

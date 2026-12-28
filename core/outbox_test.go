@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -742,7 +743,6 @@ func TestHTTPIdempotencyHardening(t *testing.T) {
 		w.Header().Set("Connection", "X-Custom-Hop")
 		w.Header().Set("X-Custom-Hop", "drop-me")
 		w.Header().Set("Date", "Sun, 27 Dec 2026 00:00:00 GMT")
-		w.Header().Set("Set-Cookie", "sid=secret")
 		w.Header().Set("X-Keep", "yes")
 		if r.URL.Query().Get("big") == "1" {
 			w.WriteHeader(http.StatusOK)
@@ -824,9 +824,11 @@ func TestHTTPIdempotencyHardening(t *testing.T) {
 	}
 	if rrReplay.Header().Get("X-Keep") != "yes" ||
 		rrReplay.Header().Get("X-Custom-Hop") != "" ||
-		rrReplay.Header().Get("Date") != "" ||
-		rrReplay.Header().Get("Set-Cookie") != "" {
-		t.Fatalf("hop-by-hop/Date/Set-Cookie headers were not filtered on replay: %+v", rrReplay.Header())
+		rrReplay.Header().Get("Date") != "" {
+		t.Fatalf("hop-by-hop/Date headers were not filtered on replay: %+v", rrReplay.Header())
+	}
+	if filtered := filterHeaders(http.Header{"Set-Cookie": {"sid=secret"}, "X-Keep": {"yes"}}); filtered.Get("Set-Cookie") != "" || filtered.Get("X-Keep") != "yes" {
+		t.Fatalf("filterHeaders must still strip Set-Cookie as defense-in-depth: %+v", filtered)
 	}
 
 	// Response exceeding MaxResponseBodyBytes is NOT cached and releases the key.
@@ -988,5 +990,220 @@ func TestHTTPIdempotencyStreamingOverflowAndBoundary(t *testing.T) {
 	handler.ServeHTTP(rrP2, reqP2)
 	if rrP2.Code != http.StatusOK || rrP2.Body.String() != "12345678901" {
 		t.Fatalf("expected retry after panic-overflow to succeed, got code=%d body=%q", rrP2.Code, rrP2.Body.String())
+	}
+}
+
+func TestRelayerShutdownReleasesUnattemptedRecords(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	clk := newFakeClock(time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC))
+	store := NewMemoryStore()
+	for _, id := range []string{"m-1", "m-2", "m-3"} {
+		_ = store.Insert(ctx, Record{
+			ID:          id,
+			Topic:       "orders",
+			Status:      StatusPending,
+			MaxAttempts: 1,
+			AvailableAt: clk.Now(),
+			CreatedAt:   clk.Now(),
+		})
+	}
+
+	pollCtx, cancel := context.WithCancel(ctx)
+	var called atomic.Int32
+	pub := publisherFunc(func(pCtx context.Context, _ Record) error {
+		if called.Add(1) == 1 {
+			cancel()
+			return pCtx.Err()
+		}
+		return nil
+	})
+	relayer, err := NewRelayer(store, pub, WithRelayerClock(clk), WithBatchSize(10), WithJitter(math.NaN()))
+	if err != nil {
+		t.Fatalf("NewRelayer: %v", err)
+	}
+	if relayer.jitter != 0 {
+		t.Fatalf("expected NaN jitter normalized to 0, got %v", relayer.jitter)
+	}
+	_, _ = relayer.PollOnce(pollCtx)
+
+	r1, _ := store.Get("m-1")
+	if r1.Status != StatusProcessing {
+		t.Fatalf("expected in-flight m-1 to stay processing, got %s", r1.Status)
+	}
+	for _, id := range []string{"m-2", "m-3"} {
+		r, _ := store.Get(id)
+		if r.Status != StatusPending || r.Attempts != 0 {
+			t.Fatalf("expected unattempted %s reset to pending attempts=0, got status=%s attempts=%d", id, r.Status, r.Attempts)
+		}
+	}
+
+	// Next poll publishes m-2 and m-3 cleanly without dead-lettering them.
+	n, err := relayer.PollOnce(ctx)
+	if err != nil || n != 2 {
+		t.Fatalf("expected next poll n=2 err=nil, got n=%d err=%v", n, err)
+	}
+	for _, id := range []string{"m-2", "m-3"} {
+		r, _ := store.Get(id)
+		if r.Status != StatusPublished {
+			t.Fatalf("expected %s published, got %s", id, r.Status)
+		}
+	}
+}
+
+func TestHTTPIdempotencyClientDisconnectAndLongScope(t *testing.T) {
+	t.Parallel()
+	store := NewMemoryStore()
+	var handlerCalls atomic.Int32
+	handler := HTTPMiddleware(IdempotencyConfig{Store: store})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if handlerCalls.Add(1) == 1 && r.URL.Query().Get("abort") == "1" {
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte("created"))
+	}))
+
+	// Canceled request returning without writing headers must release lock instead of caching 200.
+	cCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	reqAbort := httptest.NewRequest(http.MethodPost, "/orders?abort=1", nil).WithContext(cCtx)
+	reqAbort.Header.Set("Idempotency-Key", "k-abort")
+	handler.ServeHTTP(httptest.NewRecorder(), reqAbort)
+
+	reqRetry := httptest.NewRequest(http.MethodPost, "/orders?abort=1", nil)
+	reqRetry.Header.Set("Idempotency-Key", "k-abort")
+	rrRetry := httptest.NewRecorder()
+	handler.ServeHTTP(rrRetry, reqRetry)
+	if rrRetry.Code != http.StatusCreated || rrRetry.Header().Get("X-Idempotent-Replayed") != "" {
+		t.Fatalf("expected fresh 201 after canceled unwritten request, got code=%d replayed=%q", rrRetry.Code, rrRetry.Header().Get("X-Idempotent-Replayed"))
+	}
+
+	// Scope > 255 bytes is normalized deterministically.
+	longPath := "/" + strings.Repeat("segment/", 40)
+	scope := normalizeScope("POST " + longPath)
+	if len(scope) > defaultIdempotencyMaxKeyBytes || !strings.HasPrefix(scope, "sha256:") {
+		t.Fatalf("unexpected normalized scope len=%d val=%q", len(scope), scope)
+	}
+	// Invalid UTF-8 / NUL scope is also hashed.
+	if s := normalizeScope("POST /bad\x00path"); !strings.HasPrefix(s, "sha256:") {
+		t.Fatalf("expected hashed scope for NUL byte, got %q", s)
+	}
+	// Invalid UTF-8 or CTL Idempotency-Key returns 400.
+	reqBadKey := httptest.NewRequest(http.MethodPost, "/orders", nil)
+	reqBadKey.Header.Set("Idempotency-Key", "bad\x7fkey")
+	rrBadKey := httptest.NewRecorder()
+	handler.ServeHTTP(rrBadKey, reqBadKey)
+	if rrBadKey.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for CTL idempotency key, got %d", rrBadKey.Code)
+	}
+}
+
+func TestHTTPIdempotencySetCookieFlushAndCopyHeaders(t *testing.T) {
+	t.Parallel()
+	dst := http.Header{"Vary": {"Origin"}}
+	copyHeaders(dst, http.Header{"vary": {"Accept-Encoding"}})
+	if vals := dst["Vary"]; len(vals) != 2 || vals[0] != "Origin" || vals[1] != "Accept-Encoding" {
+		t.Fatalf("expected canonical Vary append, got %+v", dst)
+	}
+
+	store := NewMemoryStore()
+	var calls atomic.Int32
+	handler := HTTPMiddleware(IdempotencyConfig{Store: store})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		switch r.URL.Path {
+		case "/cookie":
+			http.SetCookie(w, &http.Cookie{Name: "sid", Value: "abc"})
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte("ok"))
+		case "/stream":
+			f, ok := w.(http.Flusher)
+			if !ok {
+				http.Error(w, "no flusher", http.StatusInternalServerError)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("chunk1"))
+			f.Flush()
+		}
+	}))
+
+	// Set-Cookie response must release lock instead of caching cookie-less response.
+	for range 2 {
+		req := httptest.NewRequest(http.MethodPost, "/cookie", nil)
+		req.Header.Set("Idempotency-Key", "k-cookie")
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+		if rr.Code != http.StatusCreated || rr.Header().Get("X-Idempotent-Replayed") != "" {
+			t.Fatalf("expected uncached 201 for Set-Cookie response, got code=%d replayed=%q", rr.Code, rr.Header().Get("X-Idempotent-Replayed"))
+		}
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("expected 2 fresh calls for Set-Cookie endpoint, got %d", calls.Load())
+	}
+
+	// Flusher switches to streaming pass-through and releases lock.
+	reqS := httptest.NewRequest(http.MethodPost, "/stream", nil)
+	reqS.Header.Set("Idempotency-Key", "k-stream")
+	rrS := httptest.NewRecorder()
+	handler.ServeHTTP(rrS, reqS)
+	if rrS.Code != http.StatusOK || !rrS.Flushed || rrS.Body.String() != "chunk1" {
+		t.Fatalf("expected flushed stream response, got code=%d flushed=%v body=%q", rrS.Code, rrS.Flushed, rrS.Body.String())
+	}
+	reqS2 := httptest.NewRequest(http.MethodPost, "/stream", nil)
+	reqS2.Header.Set("Idempotency-Key", "k-stream")
+	rrS2 := httptest.NewRecorder()
+	handler.ServeHTTP(rrS2, reqS2)
+	if rrS2.Header().Get("X-Idempotent-Replayed") != "" {
+		t.Fatalf("expected streamed response not to be cached, got replayed=%q", rrS2.Header().Get("X-Idempotent-Replayed"))
+	}
+}
+
+func TestReleasePendingLeaseFencingAndAvailableAt(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	clk := newFakeClock(time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC))
+	store := NewMemoryStore()
+	origAvail := clk.Now().Add(-time.Minute).Truncate(time.Microsecond)
+	_ = store.Insert(ctx, Record{
+		ID:          "m-fence",
+		Topic:       "orders",
+		Status:      StatusPending,
+		MaxAttempts: 3,
+		AvailableAt: origAvail,
+		CreatedAt:   origAvail,
+	})
+
+	// Empty workerID is rejected in ClaimBatch.
+	if _, err := store.ClaimBatch(ctx, "", 1, time.Second, clk.Now()); !errors.Is(err, ErrEmptyWorkerID) {
+		t.Fatalf("expected ErrEmptyWorkerID, got %v", err)
+	}
+
+	batch1, err := store.ClaimBatch(ctx, "same-worker", 1, 10*time.Second, clk.Now())
+	if err != nil || len(batch1) != 1 || batch1[0].LockedUntil == nil {
+		t.Fatalf("ClaimBatch 1 failed: %+v err=%v", batch1, err)
+	}
+	staleLease := *batch1[0].LockedUntil
+
+	// Lease expires and same workerID reclaims it.
+	clk.Advance(20 * time.Second)
+	batch2, err := store.ClaimBatch(ctx, "same-worker", 1, 10*time.Second, clk.Now())
+	if err != nil || len(batch2) != 1 || batch2[0].LockedUntil == nil {
+		t.Fatalf("ClaimBatch 2 failed: %+v err=%v", batch2, err)
+	}
+	if err := store.ReleasePending(ctx, "m-fence", "same-worker", staleLease); err != nil {
+		t.Fatalf("ReleasePending stale: %v", err)
+	}
+	rec, _ := store.Get("m-fence")
+	if rec.Status != StatusProcessing || rec.Attempts != 2 {
+		t.Fatalf("stale release must not affect newer lease, got status=%s attempts=%d", rec.Status, rec.Attempts)
+	}
+
+	// Matching lease releases cleanly and preserves original AvailableAt.
+	if err := store.ReleasePending(ctx, "m-fence", "same-worker", *batch2[0].LockedUntil); err != nil {
+		t.Fatalf("ReleasePending current: %v", err)
+	}
+	rec, _ = store.Get("m-fence")
+	if rec.Status != StatusPending || rec.Attempts != 1 || !rec.AvailableAt.Equal(origAvail) {
+		t.Fatalf("expected pending attempts=1 origAvail=%v, got status=%s attempts=%d avail=%v", origAvail, rec.Status, rec.Attempts, rec.AvailableAt)
 	}
 }
