@@ -67,13 +67,23 @@ func safeResolveDB(ctx context.Context, connection string) (conn *db.DB, err err
 // laraveltest.RefreshDatabase). Callers mixing multiple database connections
 // should prefer StoresFromContext, which scopes transaction extraction to the
 // resolved connection pool.
+func isTransactionHandle(ctx context.Context, conn *db.DB) bool {
+	if conn == nil {
+		return false
+	}
+	if conn.InTransaction() {
+		return true
+	}
+	return db.From(db.Outside(conn.Context(ctx))) != conn
+}
+
 func TxExtractor(connection string) core.TxExtractor {
 	return func(ctx context.Context) core.DBTX {
 		if tx, ok := core.TxFromContext(ctx); ok {
 			return tx
 		}
 		conn, err := safeResolveDB(ctx, connection)
-		if err != nil || conn == nil || !conn.InTransaction() {
+		if err != nil || conn == nil || !isTransactionHandle(ctx, conn) {
 			return nil
 		}
 		return conn
@@ -96,7 +106,7 @@ func StoresFromContext(ctx context.Context, cfg Config) (*Stores, error) {
 			return tx
 		}
 		callConn, err := safeResolveDB(callCtx, cfg.Connection)
-		if err != nil || callConn == nil || !callConn.InTransaction() {
+		if err != nil || callConn == nil || !isTransactionHandle(callCtx, callConn) {
 			return nil
 		}
 		if callConn.Pool() != baseConn.Pool() {

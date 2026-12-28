@@ -78,7 +78,7 @@ func (i *InboxStore) PruneInbox(ctx context.Context, expiredBefore time.Time, li
 		limit = core.DefaultPruneLimit
 	}
 	table := i.store.tableName("inbox_messages")
-	cutoff := expiredBefore.UTC()
+	cutoff := expiredBefore.UTC().Truncate(time.Microsecond)
 	selectQuery := fmt.Sprintf(`
 		SELECT consumer_group, message_id
 		FROM %s

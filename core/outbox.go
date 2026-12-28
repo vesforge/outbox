@@ -314,7 +314,7 @@ func (r *Relayer) PollOnce(ctx context.Context) (int, error) {
 
 		if rec.MaxAttempts > 0 && rec.Attempts > rec.MaxAttempts {
 			markCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultMarkTimeout)
-			markErr := r.store.MarkFailed(markCtx, rec.ID, r.workerID, "max attempts exceeded", r.clock.Now(), true)
+			markErr := r.markFailed(markCtx, rec, "max attempts exceeded", r.clock.Now(), true)
 			cancel()
 			if markErr != nil {
 				errs = append(errs, markErr)
@@ -333,7 +333,7 @@ func (r *Relayer) PollOnce(ctx context.Context) (int, error) {
 			nextAt := r.clock.Now().Add(r.backoffDuration(rec.Attempts))
 			errMsg := truncateUTF8(pubErr.Error(), maxOutboxLastErrorSize)
 			markCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultMarkTimeout)
-			markErr := r.store.MarkFailed(markCtx, rec.ID, r.workerID, errMsg, nextAt, dead)
+			markErr := r.markFailed(markCtx, rec, errMsg, nextAt, dead)
 			cancel()
 			if markErr != nil {
 				errs = append(errs, markErr)
@@ -342,7 +342,7 @@ func (r *Relayer) PollOnce(ctx context.Context) (int, error) {
 		}
 
 		markCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultMarkTimeout)
-		markErr := r.store.MarkPublished(markCtx, rec.ID, r.workerID, r.clock.Now())
+		markErr := r.markPublished(markCtx, rec, r.clock.Now())
 		cancel()
 		if markErr != nil {
 			errs = append(errs, markErr)
@@ -350,6 +350,24 @@ func (r *Relayer) PollOnce(ctx context.Context) (int, error) {
 	}
 
 	return processed, errors.Join(errs...)
+}
+
+func (r *Relayer) markPublished(ctx context.Context, rec Record, publishedAt time.Time) error {
+	if rec.LockedUntil != nil {
+		if fs, ok := r.store.(OutboxFencedStore); ok {
+			return fs.MarkPublishedFenced(ctx, rec.ID, r.workerID, *rec.LockedUntil, publishedAt)
+		}
+	}
+	return r.store.MarkPublished(ctx, rec.ID, r.workerID, publishedAt)
+}
+
+func (r *Relayer) markFailed(ctx context.Context, rec Record, errMsg string, nextAvailableAt time.Time, dead bool) error {
+	if rec.LockedUntil != nil {
+		if fs, ok := r.store.(OutboxFencedStore); ok {
+			return fs.MarkFailedFenced(ctx, rec.ID, r.workerID, errMsg, *rec.LockedUntil, nextAvailableAt, dead)
+		}
+	}
+	return r.store.MarkFailed(ctx, rec.ID, r.workerID, errMsg, nextAvailableAt, dead)
 }
 
 func (r *Relayer) releaseUnattempted(ctx context.Context, records []Record, errs *[]error) {

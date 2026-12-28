@@ -34,8 +34,8 @@ func (i *InboxStore) RecordIfAbsent(ctx context.Context, consumerGroup, messageI
 		consumerGroup,
 		messageID,
 		topic,
-		processedAt.UTC(),
-		expiresAt.UTC(),
+		processedAt.UTC().Truncate(time.Microsecond),
+		expiresAt.UTC().Truncate(time.Microsecond),
 	)
 	if err != nil {
 		return false, fmt.Errorf("postgres: record inbox message: %w", err)
@@ -68,7 +68,7 @@ func (i *InboxStore) PruneInbox(ctx context.Context, expiredBefore time.Time, li
 		  AND m.expires_at < $1
 	`, table, table)
 
-	res, err := i.store.db.ExecContext(ctx, query, expiredBefore.UTC(), limit)
+	res, err := i.store.db.ExecContext(ctx, query, expiredBefore.UTC().Truncate(time.Microsecond), limit)
 	if err != nil {
 		return 0, fmt.Errorf("postgres: prune inbox messages: %w", err)
 	}

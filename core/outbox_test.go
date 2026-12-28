@@ -1267,3 +1267,101 @@ type failingHijackWriter struct {
 func (w *failingHijackWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return nil, nil, w.err
 }
+
+func TestRound3OutboxAndIdempotencyFixes(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// Cross-method / cross-path replay under custom ScopeFunc must return 422.
+	store := NewMemoryStore()
+	handler := HTTPMiddleware(IdempotencyConfig{
+		Store:     store,
+		ScopeFunc: func(*http.Request) string { return "tenant-1" },
+	})(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	r1 := httptest.NewRequest(http.MethodPost, "/orders", bytes.NewBufferString(`{"id":1}`))
+	r1.Header.Set("Idempotency-Key", "shared-key")
+	rr1 := httptest.NewRecorder()
+	handler.ServeHTTP(rr1, r1)
+	if rr1.Code != http.StatusCreated {
+		t.Fatalf("expected 201, got %d", rr1.Code)
+	}
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodDelete, "/orders"},
+		{http.MethodPost, "/refunds"},
+	} {
+		r := httptest.NewRequest(tc.method, tc.path, bytes.NewBufferString(`{"id":1}`))
+		r.Header.Set("Idempotency-Key", "shared-key")
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, r)
+		if rr.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("expected 422 for %s %s with same tenant key/body, got %d", tc.method, tc.path, rr.Code)
+		}
+	}
+
+	// PruneOutbox(T) must not delete a record published at T even when T has nanoseconds.
+	pubTime := time.Date(2026, 12, 28, 12, 0, 0, 789, time.UTC)
+	_ = store.Insert(ctx, Record{
+		ID:          "m-exact",
+		Topic:       "orders",
+		Status:      StatusPending,
+		MaxAttempts: 3,
+		AvailableAt: pubTime,
+		CreatedAt:   pubTime,
+	})
+	claimed, _ := store.ClaimBatch(ctx, "w1", 1, 10*time.Second, pubTime)
+	if err := store.MarkPublished(ctx, "m-exact", "w1", pubTime); err != nil {
+		t.Fatalf("MarkPublished: %v", err)
+	}
+	if n, err := store.PruneOutbox(ctx, pubTime, 10); err != nil || n != 0 {
+		t.Fatalf("expected 0 pruned for exact timestamp T, got n=%d err=%v", n, err)
+	}
+
+	// Fenced MarkPublishedFenced / MarkFailedFenced ignore stale lease token.
+	_ = store.Insert(ctx, Record{
+		ID:          "m-fenced-mark",
+		Topic:       "orders",
+		Status:      StatusPending,
+		MaxAttempts: 3,
+		AvailableAt: pubTime,
+		CreatedAt:   pubTime,
+	})
+	b1, _ := store.ClaimBatch(ctx, "w-same", 1, 5*time.Second, pubTime)
+	staleUntil := *b1[0].LockedUntil
+	b2, _ := store.ClaimBatch(ctx, "w-same", 1, 5*time.Second, pubTime.Add(10*time.Second))
+	if len(b2) != 1 {
+		t.Fatalf("expected reclaim, got %+v", b2)
+	}
+	_ = store.MarkPublishedFenced(ctx, "m-fenced-mark", "w-same", staleUntil, pubTime.Add(11*time.Second))
+	_ = store.MarkFailedFenced(ctx, "m-fenced-mark", "w-same", "stale err", staleUntil, pubTime.Add(time.Minute), true)
+	got, _ := store.Get("m-fenced-mark")
+	if got.Status != StatusProcessing {
+		t.Fatalf("stale fenced mark mutated newer lease: status=%s", got.Status)
+	}
+	_ = claimed
+
+	// MemoryStore.ClaimBatch orders expired leases by (LockedUntil, ID).
+	base := time.Date(2026, 12, 28, 13, 0, 0, 0, time.UTC)
+	lEarly := base.Add(-20 * time.Second)
+	lLate := base.Add(-5 * time.Second)
+	stOrd := NewMemoryStore()
+	_ = stOrd.Insert(ctx, Record{ID: "late-lease", Status: StatusProcessing, AvailableAt: base.Add(-time.Hour), LockedUntil: &lLate, LockedBy: "w", CreatedAt: base})
+	_ = stOrd.Insert(ctx, Record{ID: "early-lease", Status: StatusProcessing, AvailableAt: base.Add(-time.Minute), LockedUntil: &lEarly, LockedBy: "w", CreatedAt: base})
+	ordBatch, err := stOrd.ClaimBatch(ctx, "w2", 1, 10*time.Second, base)
+	if err != nil || len(ordBatch) != 1 || ordBatch[0].ID != "early-lease" {
+		t.Fatalf("expected expired lease ordering by LockedUntil (early-lease), got %+v err=%v", ordBatch, err)
+	}
+
+	// responseRecorder implements Unwrap and rejects non-empty body on 204.
+	rr := httptest.NewRecorder()
+	rec := &responseRecorder{w: rr, headers: make(http.Header), maxBodyBytes: 64}
+	if rec.Unwrap() != rr {
+		t.Fatal("expected Unwrap to return underlying ResponseWriter")
+	}
+	rec.WriteHeader(http.StatusNoContent)
+	if _, err := rec.Write([]byte("nope")); !errors.Is(err, http.ErrBodyNotAllowed) {
+		t.Fatalf("expected http.ErrBodyNotAllowed for 204 write, got %v", err)
+	}
+}

@@ -85,14 +85,6 @@ func (o *OutboxStore) ClaimBatch(ctx context.Context, workerID string, limit int
 		return nil, nil
 	}
 
-	// Use READ COMMITTED to disable InnoDB gap locks on secondary-index
-	// FOR UPDATE SKIP LOCKED scans and prevent Error 1213 deadlocks.
-	tx, err := o.store.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
-	if err != nil {
-		return nil, fmt.Errorf("mysql: begin claim tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
 	nowUTC := now.UTC().Truncate(time.Microsecond)
 	leaseEnd := nowUTC.Add(leaseDuration).Truncate(time.Microsecond)
 	table := o.store.tableName("outbox_messages")
@@ -108,73 +100,90 @@ func (o *OutboxStore) ClaimBatch(ctx context.Context, workerID string, limit int
 		FOR UPDATE SKIP LOCKED
 	`, table)
 
-	records, err := selectClaimRows(ctx, tx, pendingQuery, nowUTC, limit)
+	leaseQuery := fmt.Sprintf(`
+		SELECT id, topic, aggregate_key, payload, headers,
+		       status, attempts, max_attempts, available_at,
+		       locked_until, locked_by, last_error, created_at, published_at
+		FROM %s
+		WHERE status = 'processing' AND locked_until <= ?
+		ORDER BY locked_until ASC, id ASC
+		LIMIT ?
+		FOR UPDATE SKIP LOCKED
+	`, table)
+
+	var claimed []core.Record
+	err := retryDeadlock(ctx, func() error {
+		// Use READ COMMITTED to disable InnoDB gap locks on secondary-index
+		// FOR UPDATE SKIP LOCKED scans and prevent Error 1213 deadlocks.
+		tx, err := o.store.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+		if err != nil {
+			return fmt.Errorf("mysql: begin claim tx: %w", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		records, err := selectClaimRows(ctx, tx, pendingQuery, nowUTC, limit)
+		if err != nil {
+			return err
+		}
+
+		if remaining := limit - len(records); remaining > 0 {
+			reclaimed, err := selectClaimRows(ctx, tx, leaseQuery, nowUTC, remaining)
+			if err != nil {
+				return err
+			}
+			records = append(records, reclaimed...)
+		}
+
+		if len(records) == 0 {
+			if err := tx.Commit(); err != nil {
+				return fmt.Errorf("mysql: commit empty claim tx: %w", err)
+			}
+			claimed = nil
+			return nil
+		}
+
+		sort.Slice(records, func(i, j int) bool {
+			if !records[i].AvailableAt.Equal(records[j].AvailableAt) {
+				return records[i].AvailableAt.Before(records[j].AvailableAt)
+			}
+			return records[i].ID < records[j].ID
+		})
+
+		placeholders := make([]string, len(records))
+		args := make([]any, 0, len(records)+2)
+		args = append(args, workerID, leaseEnd)
+		for i := range records {
+			placeholders[i] = "?"
+			args = append(args, records[i].ID)
+			records[i].Status = core.StatusProcessing
+			records[i].Attempts++
+			records[i].LockedBy = workerID
+			until := leaseEnd
+			records[i].LockedUntil = &until
+		}
+
+		updateQuery := fmt.Sprintf(`
+			UPDATE %s
+			SET status = 'processing',
+			    attempts = attempts + 1,
+			    locked_by = ?,
+			    locked_until = ?
+			WHERE id IN (%s)
+		`, table, strings.Join(placeholders, ", "))
+
+		if _, err := tx.ExecContext(ctx, updateQuery, args...); err != nil {
+			return fmt.Errorf("mysql: mark batch processing: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("mysql: commit claim tx: %w", err)
+		}
+		claimed = records
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-
-	if remaining := limit - len(records); remaining > 0 {
-		leaseQuery := fmt.Sprintf(`
-			SELECT id, topic, aggregate_key, payload, headers,
-			       status, attempts, max_attempts, available_at,
-			       locked_until, locked_by, last_error, created_at, published_at
-			FROM %s
-			WHERE status = 'processing' AND locked_until <= ?
-			ORDER BY locked_until ASC, id ASC
-			LIMIT ?
-			FOR UPDATE SKIP LOCKED
-		`, table)
-
-		reclaimed, err := selectClaimRows(ctx, tx, leaseQuery, nowUTC, remaining)
-		if err != nil {
-			return nil, err
-		}
-		records = append(records, reclaimed...)
-	}
-
-	if len(records) == 0 {
-		if err := tx.Commit(); err != nil {
-			return nil, fmt.Errorf("mysql: commit empty claim tx: %w", err)
-		}
-		return nil, nil
-	}
-
-	sort.Slice(records, func(i, j int) bool {
-		if !records[i].AvailableAt.Equal(records[j].AvailableAt) {
-			return records[i].AvailableAt.Before(records[j].AvailableAt)
-		}
-		return records[i].ID < records[j].ID
-	})
-
-	placeholders := make([]string, len(records))
-	args := make([]any, 0, len(records)+2)
-	args = append(args, workerID, leaseEnd)
-	for i := range records {
-		placeholders[i] = "?"
-		args = append(args, records[i].ID)
-		records[i].Status = core.StatusProcessing
-		records[i].Attempts++
-		records[i].LockedBy = workerID
-		until := leaseEnd
-		records[i].LockedUntil = &until
-	}
-
-	updateQuery := fmt.Sprintf(`
-		UPDATE %s
-		SET status = 'processing',
-		    attempts = attempts + 1,
-		    locked_by = ?,
-		    locked_until = ?
-		WHERE id IN (%s)
-	`, table, strings.Join(placeholders, ", "))
-
-	if _, err := tx.ExecContext(ctx, updateQuery, args...); err != nil {
-		return nil, fmt.Errorf("mysql: mark batch processing: %w", err)
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("mysql: commit claim tx: %w", err)
-	}
-	return records, nil
+	return claimed, nil
 }
 
 func selectClaimRows(ctx context.Context, tx *sql.Tx, query string, nowUTC time.Time, limit int) ([]core.Record, error) {
@@ -259,6 +268,69 @@ func (o *OutboxStore) MarkFailed(ctx context.Context, id, workerID, errMsg strin
 	return nil
 }
 
+// MarkPublishedFenced transitions a leased record to StatusPublished when locked_until matches expectedLockedUntil.
+func (o *OutboxStore) MarkPublishedFenced(ctx context.Context, id, workerID string, expectedLockedUntil, publishedAt time.Time) error {
+	if workerID == "" {
+		return core.ErrEmptyWorkerID
+	}
+	query := fmt.Sprintf(`
+		UPDATE %s
+		SET status = 'published',
+		    locked_by = '',
+		    locked_until = NULL,
+		    last_error = '',
+		    published_at = ?
+		WHERE id = ? AND status = 'processing' AND locked_by = ? AND locked_until = ?
+	`, o.store.tableName("outbox_messages"))
+
+	if _, err := o.store.db.ExecContext(ctx, query,
+		publishedAt.UTC().Truncate(time.Microsecond),
+		id,
+		workerID,
+		expectedLockedUntil.UTC().Truncate(time.Microsecond),
+	); err != nil {
+		return fmt.Errorf("mysql: mark published fenced: %w", err)
+	}
+	return nil
+}
+
+// MarkFailedFenced records a delivery error when locked_until matches expectedLockedUntil.
+func (o *OutboxStore) MarkFailedFenced(ctx context.Context, id, workerID, errMsg string, expectedLockedUntil, nextAvailableAt time.Time, dead bool) error {
+	if workerID == "" {
+		return core.ErrEmptyWorkerID
+	}
+	table := o.store.tableName("outbox_messages")
+	expectedUTC := expectedLockedUntil.UTC().Truncate(time.Microsecond)
+	if dead {
+		query := fmt.Sprintf(`
+			UPDATE %s
+			SET status = 'dead',
+			    locked_by = '',
+			    locked_until = NULL,
+			    last_error = ?
+			WHERE id = ? AND status = 'processing' AND locked_by = ? AND locked_until = ?
+		`, table)
+		if _, err := o.store.db.ExecContext(ctx, query, errMsg, id, workerID, expectedUTC); err != nil {
+			return fmt.Errorf("mysql: mark dead fenced: %w", err)
+		}
+		return nil
+	}
+
+	query := fmt.Sprintf(`
+		UPDATE %s
+		SET status = 'pending',
+		    locked_by = '',
+		    locked_until = NULL,
+		    last_error = ?,
+		    available_at = ?
+		WHERE id = ? AND status = 'processing' AND locked_by = ? AND locked_until = ?
+	`, table)
+	if _, err := o.store.db.ExecContext(ctx, query, errMsg, nextAvailableAt.UTC().Truncate(time.Microsecond), id, workerID, expectedUTC); err != nil {
+		return fmt.Errorf("mysql: mark failed fenced: %w", err)
+	}
+	return nil
+}
+
 // ReleasePending returns a claimed-but-unattempted record to pending without burning an attempt.
 // It preserves available_at and fences the release on expectedLockedUntil.
 func (o *OutboxStore) ReleasePending(ctx context.Context, id, workerID string, expectedLockedUntil time.Time) error {
@@ -286,7 +358,7 @@ func (o *OutboxStore) PruneOutbox(ctx context.Context, publishedBefore time.Time
 		limit = core.DefaultPruneLimit
 	}
 	table := o.store.tableName("outbox_messages")
-	cutoff := publishedBefore.UTC()
+	cutoff := publishedBefore.UTC().Truncate(time.Microsecond)
 	selectQuery := fmt.Sprintf(`
 		SELECT id
 		FROM %s

@@ -50,6 +50,14 @@ type OutboxReleaseStore interface {
 	ReleasePending(ctx context.Context, id, workerID string, expectedLockedUntil time.Time) error
 }
 
+// OutboxFencedStore is an optional extension allowing Relayer to fence
+// MarkPublished and MarkFailed on expectedLockedUntil so a stale worker sharing
+// workerID cannot overwrite a newer lease.
+type OutboxFencedStore interface {
+	MarkPublishedFenced(ctx context.Context, id, workerID string, expectedLockedUntil, publishedAt time.Time) error
+	MarkFailedFenced(ctx context.Context, id, workerID, errMsg string, expectedLockedUntil, nextAvailableAt time.Time, dead bool) error
+}
+
 // InboxStore tracks processed message IDs per consumer group.
 type InboxStore interface {
 	RecordIfAbsent(ctx context.Context, consumerGroup, messageID, topic string, processedAt, expiresAt time.Time) (bool, error)

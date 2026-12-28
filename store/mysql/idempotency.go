@@ -241,7 +241,7 @@ func (s *IdempotencyStore) PruneIdempotency(ctx context.Context, expiredBefore t
 		limit = core.DefaultPruneLimit
 	}
 	table := s.store.tableName("idempotency_keys")
-	cutoff := expiredBefore.UTC()
+	cutoff := expiredBefore.UTC().Truncate(time.Microsecond)
 	selectQuery := fmt.Sprintf(`
 		SELECT scope, idempotency_key
 		FROM %s

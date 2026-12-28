@@ -129,7 +129,7 @@ func HTTPMiddleware(rawCfg IdempotencyConfig) func(http.Handler) http.Handler {
 				return
 			}
 
-			reqHash := hashRequest(r.URL.RawQuery, body)
+			reqHash := hashRequest(r.Method, r.URL.Path, r.URL.RawQuery, body)
 			scope := normalizeScope(cfg.ScopeFunc(r))
 			now := cfg.Clock.Now()
 
@@ -236,8 +236,12 @@ func normalizeScope(scope string) string {
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
-func hashRequest(rawQuery string, body []byte) string {
+func hashRequest(method, path, rawQuery string, body []byte) string {
 	h := sha256.New()
+	_, _ = h.Write([]byte(method))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(path))
+	_, _ = h.Write([]byte{0})
 	_, _ = h.Write([]byte(rawQuery))
 	_, _ = h.Write([]byte{0})
 	_, _ = h.Write(body)
@@ -385,9 +389,16 @@ func (r *responseRecorder) WriteHeader(code int) {
 	r.wroteHeader = true
 }
 
+func (r *responseRecorder) Unwrap() http.ResponseWriter {
+	return r.w
+}
+
 func (r *responseRecorder) Write(p []byte) (int, error) {
 	if !r.wroteHeader {
 		r.WriteHeader(http.StatusOK)
+	}
+	if len(p) > 0 && (r.statusCode() == http.StatusNoContent || r.statusCode() == http.StatusNotModified) {
+		return 0, http.ErrBodyNotAllowed
 	}
 	if r.overflowed {
 		return r.w.Write(p)
@@ -421,17 +432,11 @@ func (r *responseRecorder) Flush() {
 			r.body = bytes.Buffer{}
 		}
 	}
-	if f, ok := r.w.(http.Flusher); ok {
-		f.Flush()
-	}
+	_ = http.NewResponseController(r.w).Flush()
 }
 
 func (r *responseRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	h, ok := r.w.(http.Hijacker)
-	if !ok {
-		return nil, nil, http.ErrNotSupported
-	}
-	conn, rw, err := h.Hijack()
+	conn, rw, err := http.NewResponseController(r.w).Hijack()
 	if err == nil {
 		r.overflowed = true
 	}

@@ -316,6 +316,69 @@ func (o *OutboxStore) MarkFailed(ctx context.Context, id, workerID, errMsg strin
 	return nil
 }
 
+// MarkPublishedFenced transitions a leased record to StatusPublished when locked_until matches expectedLockedUntil.
+func (o *OutboxStore) MarkPublishedFenced(ctx context.Context, id, workerID string, expectedLockedUntil, publishedAt time.Time) error {
+	if workerID == "" {
+		return core.ErrEmptyWorkerID
+	}
+	query := fmt.Sprintf(`
+		UPDATE %s
+		SET status = 'published',
+		    locked_by = '',
+		    locked_until = NULL,
+		    last_error = '',
+		    published_at = $1
+		WHERE id = $2 AND status = 'processing' AND locked_by = $3 AND locked_until = $4
+	`, o.store.tableName("outbox_messages"))
+
+	if _, err := o.store.db.ExecContext(ctx, query,
+		publishedAt.UTC().Truncate(time.Microsecond),
+		id,
+		workerID,
+		expectedLockedUntil.UTC().Truncate(time.Microsecond),
+	); err != nil {
+		return fmt.Errorf("postgres: mark published fenced: %w", err)
+	}
+	return nil
+}
+
+// MarkFailedFenced records a delivery error when locked_until matches expectedLockedUntil.
+func (o *OutboxStore) MarkFailedFenced(ctx context.Context, id, workerID, errMsg string, expectedLockedUntil, nextAvailableAt time.Time, dead bool) error {
+	if workerID == "" {
+		return core.ErrEmptyWorkerID
+	}
+	table := o.store.tableName("outbox_messages")
+	expectedUTC := expectedLockedUntil.UTC().Truncate(time.Microsecond)
+	if dead {
+		query := fmt.Sprintf(`
+			UPDATE %s
+			SET status = 'dead',
+			    locked_by = '',
+			    locked_until = NULL,
+			    last_error = $1
+			WHERE id = $2 AND status = 'processing' AND locked_by = $3 AND locked_until = $4
+		`, table)
+		if _, err := o.store.db.ExecContext(ctx, query, errMsg, id, workerID, expectedUTC); err != nil {
+			return fmt.Errorf("postgres: mark dead fenced: %w", err)
+		}
+		return nil
+	}
+
+	query := fmt.Sprintf(`
+		UPDATE %s
+		SET status = 'pending',
+		    locked_by = '',
+		    locked_until = NULL,
+		    last_error = $1,
+		    available_at = $2
+		WHERE id = $3 AND status = 'processing' AND locked_by = $4 AND locked_until = $5
+	`, table)
+	if _, err := o.store.db.ExecContext(ctx, query, errMsg, nextAvailableAt.UTC().Truncate(time.Microsecond), id, workerID, expectedUTC); err != nil {
+		return fmt.Errorf("postgres: mark failed fenced: %w", err)
+	}
+	return nil
+}
+
 // ReleasePending returns a claimed-but-unattempted record to pending without burning an attempt.
 // It preserves available_at and fences the release on expectedLockedUntil.
 func (o *OutboxStore) ReleasePending(ctx context.Context, id, workerID string, expectedLockedUntil time.Time) error {
@@ -342,6 +405,7 @@ func (o *OutboxStore) PruneOutbox(ctx context.Context, publishedBefore time.Time
 	if limit <= 0 {
 		limit = core.DefaultPruneLimit
 	}
+	cutoff := publishedBefore.UTC().Truncate(time.Microsecond)
 	table := o.store.tableName("outbox_messages")
 	query := fmt.Sprintf(`
 		WITH doomed AS (
@@ -358,7 +422,7 @@ func (o *OutboxStore) PruneOutbox(ctx context.Context, publishedBefore time.Time
 		  AND m.published_at < $1
 	`, table, table)
 
-	res, err := o.store.db.ExecContext(ctx, query, publishedBefore.UTC(), limit)
+	res, err := o.store.db.ExecContext(ctx, query, cutoff, limit)
 	if err != nil {
 		return 0, fmt.Errorf("postgres: prune outbox messages: %w", err)
 	}

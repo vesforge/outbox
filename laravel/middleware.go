@@ -143,9 +143,14 @@ func (m Idempotency) Handle(r *web.Request, next web.Next) *web.Response {
 	body, err := readAndRestoreBody(r.Request, maxBytes)
 	if err != nil {
 		var maxErr *http.MaxBytesError
+		var webErr *web.Error
 		switch {
 		case errors.Is(err, errBodyTooLarge) || errors.As(err, &maxErr):
 			return plainError(http.StatusRequestEntityTooLarge, errBodyTooLarge.Error())
+		case errors.As(err, &webErr) && webErr.Status == http.StatusRequestEntityTooLarge:
+			return plainError(http.StatusRequestEntityTooLarge, errBodyTooLarge.Error())
+		case errors.As(err, &webErr) && webErr.Status >= 400:
+			return web.Fail(err)
 		case isTimeoutError(err):
 			return plainError(http.StatusRequestTimeout, "request body read timed out")
 		default:
@@ -179,7 +184,7 @@ func (m Idempotency) Handle(r *web.Request, next web.Next) *web.Response {
 		scope = "sha256:" + hex.EncodeToString(sum[:])
 	}
 
-	reqHash := hashRequest(r.URL.RawQuery, body)
+	reqHash := hashRequest(r.Method, r.URL.Path, r.URL.RawQuery, body)
 	now := clock.Now()
 
 	res, err := store.Acquire(r, scope, key, reqHash, now, now.Add(lockDuration), now.Add(ttl))
@@ -286,8 +291,12 @@ func isValidIdempotencyKey(key string) bool {
 	return true
 }
 
-func hashRequest(rawQuery string, body []byte) string {
+func hashRequest(method, path, rawQuery string, body []byte) string {
 	h := sha256.New()
+	_, _ = h.Write([]byte(method))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(path))
+	_, _ = h.Write([]byte{0})
 	_, _ = h.Write([]byte(rawQuery))
 	_, _ = h.Write([]byte{0})
 	_, _ = h.Write(body)

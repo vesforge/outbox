@@ -24,9 +24,9 @@ type IdempotencyStore struct {
 // Acquire claims an idempotency key inside a transaction, reclaiming expired rows/leases when safe.
 func (s *IdempotencyStore) Acquire(ctx context.Context, scope, key, requestHash string, now, lockedUntil, expiresAt time.Time) (core.AcquireResult, error) {
 	table := s.store.tableName("idempotency_keys")
-	nowUTC := now.UTC()
-	lockedUTC := lockedUntil.UTC()
-	expiresUTC := expiresAt.UTC()
+	nowUTC := now.UTC().Truncate(time.Microsecond)
+	lockedUTC := lockedUntil.UTC().Truncate(time.Microsecond)
+	expiresUTC := expiresAt.UTC().Truncate(time.Microsecond)
 
 	var (
 		res core.AcquireResult
@@ -210,7 +210,7 @@ func (s *IdempotencyStore) Complete(ctx context.Context, scope, key, lockToken s
 		WHERE scope = $5 AND idempotency_key = $6 AND status = 'in_progress' AND lock_token = $7
 	`, s.store.tableName("idempotency_keys"))
 
-	if _, err := s.store.db.ExecContext(ctx, query, status, headersJSON, body, expiresAt.UTC(), scope, key, lockToken); err != nil {
+	if _, err := s.store.db.ExecContext(ctx, query, status, headersJSON, body, expiresAt.UTC().Truncate(time.Microsecond), scope, key, lockToken); err != nil {
 		return fmt.Errorf("postgres: complete idempotency key: %w", err)
 	}
 	return nil
@@ -249,7 +249,7 @@ func (s *IdempotencyStore) PruneIdempotency(ctx context.Context, expiredBefore t
 		  AND k.expires_at < $1
 	`, table, table)
 
-	res, err := s.store.db.ExecContext(ctx, query, expiredBefore.UTC(), limit)
+	res, err := s.store.db.ExecContext(ctx, query, expiredBefore.UTC().Truncate(time.Microsecond), limit)
 	if err != nil {
 		return 0, fmt.Errorf("postgres: prune idempotency keys: %w", err)
 	}

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	laravel "go.laravel.com"
+	"go.laravel.com/config"
 	"go.laravel.com/console"
 	"go.laravel.com/db"
 	"go.laravel.com/web"
@@ -691,7 +692,7 @@ func TestIdempotencyMiddlewareEdgeCases(t *testing.T) {
 
 	// In-progress conflict returns 409 with Retry-After: 1.
 	now := time.Now().UTC()
-	_, _ = store.Acquire(context.Background(), "tenant:/a", "k-busy", hashRequest("", []byte("ok")), now, now.Add(time.Minute), now.Add(time.Hour))
+	_, _ = store.Acquire(context.Background(), "tenant:/a", "k-busy", hashRequest(http.MethodPost, "/a", "", []byte("ok")), now, now.Add(time.Minute), now.Add(time.Hour))
 	rBusy := httptest.NewRequest(http.MethodPost, "/a", bytes.NewBufferString("ok"))
 	rBusy.Header.Set("Idempotency-Key", "k-busy")
 	resBusy := mw.Handle(&web.Request{Request: rBusy}, func(*web.Request) *web.Response { return web.Text("ok") })
@@ -728,5 +729,64 @@ func TestIdempotencyMiddlewareEdgeCases(t *testing.T) {
 	_ = mwErr.Handle(&web.Request{Request: rErr3}, func(*web.Request) *web.Response { return web.Text("ok") })
 	if !strings.Contains(errBuf.String(), "write failed") {
 		t.Fatalf("expected logged complete error, got %q", errBuf.String())
+	}
+}
+
+func TestRound3LaravelIdempotencyAndEndedTx(t *testing.T) {
+	// Cross-method / cross-route replay under custom ScopeFunc returns 422.
+	store := core.NewMemoryStore()
+	mw := Idempotency{
+		Store:     store,
+		ScopeFunc: func(*web.Request) string { return "tenant-1" },
+	}
+	r1 := httptest.NewRequest(http.MethodPost, "/orders", bytes.NewBufferString(`{"id":1}`))
+	r1.Header.Set("Idempotency-Key", "shared")
+	if res := mw.Handle(&web.Request{Request: r1}, func(*web.Request) *web.Response {
+		return &web.Response{Status: http.StatusCreated, Body: []byte("ok")}
+	}); res.Status != http.StatusCreated {
+		t.Fatalf("expected 201, got %d", res.Status)
+	}
+	r2 := httptest.NewRequest(http.MethodDelete, "/orders", bytes.NewBufferString(`{"id":1}`))
+	r2.Header.Set("Idempotency-Key", "shared")
+	if res := mw.Handle(&web.Request{Request: r2}, func(*web.Request) *web.Response {
+		return &web.Response{Status: http.StatusCreated, Body: []byte("ok")}
+	}); res.Status != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 on cross-method replay, got %d", res.Status)
+	}
+
+	// *web.Error{Status: 413} from web.Limits.Body must return 413, not 400.
+	r413 := httptest.NewRequest(http.MethodPost, "/orders", errReader{err: &web.Error{Status: http.StatusRequestEntityTooLarge, Message: "too large"}})
+	r413.Header.Set("Idempotency-Key", "k-413")
+	if res := mw.Handle(&web.Request{Request: r413}, func(*web.Request) *web.Response { return web.Text("ok") }); res.Status != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for *web.Error 413, got %d", res.Status)
+	}
+
+	// Ended Laravel transaction must surface db.ErrTransactionEnded rather than falling back to pool.
+	pgDrv := &stubDriver{scheme: "testpgend", dialect: db.Postgres}
+	app, err := laravel.New(laravel.Options{
+		Env:     config.NewEnv(nil),
+		Drivers: []db.Driver{pgDrv},
+		Configure: func(cfg *config.Config, _ *config.Env) {
+			cfg.Database.URL = "testpgend://localhost/app"
+		},
+	})
+	if err != nil {
+		t.Fatalf("laravel.New: %v", err)
+	}
+	defer func() { _ = app.Close() }()
+	appCtx := app.Context(context.Background())
+	var endedCtx context.Context
+	if err := db.Transaction(appCtx, func(txCtx context.Context) error {
+		endedCtx = txCtx
+		return nil
+	}); err != nil {
+		t.Fatalf("db.Transaction: %v", err)
+	}
+	st, err := StoresFromContext(appCtx, Config{})
+	if err != nil {
+		t.Fatalf("StoresFromContext: %v", err)
+	}
+	if _, err := st.Inbox().RecordIfAbsent(endedCtx, "g", "m", "t", time.Now(), time.Now().Add(time.Hour)); !errors.Is(err, db.ErrTransactionEnded) {
+		t.Fatalf("expected ErrTransactionEnded on stale txCtx, got %v", err)
 	}
 }

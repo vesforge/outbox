@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -60,7 +61,11 @@ func TestMySQLIntegration(t *testing.T) {
 	runStoreSuite(t, db, store.Outbox(), store.Inbox(), store.Idempotency(), reset)
 
 	t.Run("ClientFoundRowsTrue_InboxDedupAndCaseSensitiveIDs", func(t *testing.T) {
-		cfrDSN := dsn + "&clientFoundRows=true"
+		sep := "&"
+		if !strings.Contains(dsn, "?") {
+			sep = "?"
+		}
+		cfrDSN := dsn + sep + "clientFoundRows=true"
 		cfrDB, err := sql.Open("mysql", cfrDSN)
 		if err != nil {
 			t.Fatalf("sql.Open clientFoundRows=true: %v", err)
@@ -106,7 +111,11 @@ func TestMySQLIntegration(t *testing.T) {
 	})
 
 	t.Run("ClientFoundRowsFalse_InboxAndAutoIncrementIsolation", func(t *testing.T) {
-		cfrDSN := dsn + "&clientFoundRows=false"
+		sep := "&"
+		if !strings.Contains(dsn, "?") {
+			sep = "?"
+		}
+		cfrDSN := dsn + sep + "clientFoundRows=false"
 		cfrDB, err := sql.Open("mysql", cfrDSN)
 		if err != nil {
 			t.Fatalf("sql.Open clientFoundRows=false: %v", err)

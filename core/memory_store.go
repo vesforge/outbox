@@ -118,7 +118,12 @@ func (s *MemoryStore) ClaimBatch(_ context.Context, workerID string, limit int, 
 		})
 	}
 	sortByAvailableAndID(pending)
-	sortByAvailableAndID(expired)
+	sort.Slice(expired, func(i, j int) bool {
+		if !expired[i].LockedUntil.Equal(*expired[j].LockedUntil) {
+			return expired[i].LockedUntil.Before(*expired[j].LockedUntil)
+		}
+		return expired[i].ID < expired[j].ID
+	})
 
 	selected := pending
 	if len(selected) > limit {
@@ -237,11 +242,67 @@ func (s *MemoryStore) ReleasePending(_ context.Context, id, workerID string, exp
 	return nil
 }
 
+// MarkPublishedFenced transitions a leased record to StatusPublished when locked_until matches expectedLockedUntil.
+func (s *MemoryStore) MarkPublishedFenced(_ context.Context, id, workerID string, expectedLockedUntil, publishedAt time.Time) error {
+	if workerID == "" {
+		return ErrEmptyWorkerID
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rec, ok := s.outbox[id]
+	if !ok {
+		return ErrRecordNotFound
+	}
+	want := expectedLockedUntil.UTC().Truncate(time.Microsecond)
+	if rec.Status != StatusProcessing || rec.LockedBy != workerID || rec.LockedUntil == nil || !rec.LockedUntil.UTC().Truncate(time.Microsecond).Equal(want) {
+		return nil
+	}
+	rec.Status = StatusPublished
+	rec.LockedBy = ""
+	rec.LockedUntil = nil
+	rec.LastError = ""
+	ts := publishedAt.UTC().Truncate(time.Microsecond)
+	rec.PublishedAt = &ts
+	s.outbox[id] = rec
+	return nil
+}
+
+// MarkFailedFenced updates a leased record for retry or marks it StatusDead when locked_until matches expectedLockedUntil.
+func (s *MemoryStore) MarkFailedFenced(_ context.Context, id, workerID, errMsg string, expectedLockedUntil, nextAvailableAt time.Time, dead bool) error {
+	if workerID == "" {
+		return ErrEmptyWorkerID
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rec, ok := s.outbox[id]
+	if !ok {
+		return ErrRecordNotFound
+	}
+	want := expectedLockedUntil.UTC().Truncate(time.Microsecond)
+	if rec.Status != StatusProcessing || rec.LockedBy != workerID || rec.LockedUntil == nil || !rec.LockedUntil.UTC().Truncate(time.Microsecond).Equal(want) {
+		return nil
+	}
+	rec.LockedBy = ""
+	rec.LockedUntil = nil
+	rec.LastError = errMsg
+	if dead {
+		rec.Status = StatusDead
+	} else {
+		rec.Status = StatusPending
+		rec.AvailableAt = nextAvailableAt.UTC().Truncate(time.Microsecond)
+	}
+	s.outbox[id] = rec
+	return nil
+}
+
 // PruneOutbox removes up to limit published outbox records older than publishedBefore.
 func (s *MemoryStore) PruneOutbox(_ context.Context, publishedBefore time.Time, limit int) (int64, error) {
 	if limit <= 0 {
 		limit = DefaultPruneLimit
 	}
+	cutoff := publishedBefore.UTC().Truncate(time.Microsecond)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -255,7 +316,7 @@ func (s *MemoryStore) PruneOutbox(_ context.Context, publishedBefore time.Time, 
 		if int(deleted) < limit &&
 			rec.Status == StatusPublished &&
 			rec.PublishedAt != nil &&
-			rec.PublishedAt.Before(publishedBefore) {
+			rec.PublishedAt.Before(cutoff) {
 			delete(s.outbox, id)
 			deleted++
 			continue
@@ -291,17 +352,19 @@ func (s *MemoryStore) Get(id string) (Record, bool) {
 
 // RecordIfAbsent inserts a deduplication marker if (consumerGroup, messageID) is not present or expired.
 func (s *MemoryStore) RecordIfAbsent(_ context.Context, consumerGroup, messageID, topic string, processedAt, expiresAt time.Time) (bool, error) {
+	processedUTC := processedAt.UTC().Truncate(time.Microsecond)
+	expiresUTC := expiresAt.UTC().Truncate(time.Microsecond)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	k := inboxKey{consumerGroup: consumerGroup, messageID: messageID}
-	if existing, ok := s.inbox[k]; ok && existing.expiresAt.After(processedAt) {
+	if existing, ok := s.inbox[k]; ok && existing.expiresAt.After(processedUTC) {
 		return false, nil
 	}
 	s.inbox[k] = inboxRecord{
 		topic:       topic,
-		processedAt: processedAt.UTC(),
-		expiresAt:   expiresAt.UTC(),
+		processedAt: processedUTC,
+		expiresAt:   expiresUTC,
 	}
 	return true, nil
 }
@@ -311,6 +374,7 @@ func (s *MemoryStore) PruneInbox(_ context.Context, expiredBefore time.Time, lim
 	if limit <= 0 {
 		limit = DefaultPruneLimit
 	}
+	cutoff := expiredBefore.UTC().Truncate(time.Microsecond)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -319,7 +383,7 @@ func (s *MemoryStore) PruneInbox(_ context.Context, expiredBefore time.Time, lim
 		if int(deleted) >= limit {
 			break
 		}
-		if v.expiresAt.Before(expiredBefore) {
+		if v.expiresAt.Before(cutoff) {
 			delete(s.inbox, k)
 			deleted++
 		}
@@ -333,19 +397,22 @@ func (s *MemoryStore) Acquire(_ context.Context, scope, key, requestHash string,
 	if err != nil {
 		return AcquireResult{}, err
 	}
+	nowUTC := now.UTC().Truncate(time.Microsecond)
+	lockedUTC := lockedUntil.UTC().Truncate(time.Microsecond)
+	expiresUTC := expiresAt.UTC().Truncate(time.Microsecond)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	k := idemKey{scope: scope, key: key}
-	if existing, ok := s.idemp[k]; ok && existing.ExpiresAt.After(now) {
+	if existing, ok := s.idemp[k]; ok && existing.ExpiresAt.After(nowUTC) {
 		if existing.RequestHash != requestHash {
 			return AcquireResult{Acquired: false, Entry: cloneEntryPublic(existing)}, ErrIdempotencyPayloadMismatch
 		}
 		if existing.Status == IdempotencyCompleted {
 			return AcquireResult{Acquired: false, Entry: cloneEntryPublic(existing)}, nil
 		}
-		if existing.LockedUntil.After(now) {
+		if existing.LockedUntil.After(nowUTC) {
 			return AcquireResult{Acquired: false, Entry: cloneEntryPublic(existing)}, ErrIdempotencyConflict
 		}
 	}
@@ -356,8 +423,8 @@ func (s *MemoryStore) Acquire(_ context.Context, scope, key, requestHash string,
 		RequestHash: requestHash,
 		Status:      IdempotencyInProgress,
 		LockToken:   token,
-		LockedUntil: lockedUntil.UTC(),
-		ExpiresAt:   expiresAt.UTC(),
+		LockedUntil: lockedUTC,
+		ExpiresAt:   expiresUTC,
 	}
 	s.idemp[k] = entry
 	return AcquireResult{Acquired: true, Entry: cloneEntry(entry)}, nil
@@ -377,7 +444,7 @@ func (s *MemoryStore) Complete(_ context.Context, scope, key, lockToken string, 
 	entry.ResponseStatus = status
 	entry.ResponseHeaders = headers.Clone()
 	entry.ResponseBody = cloneBytes(body)
-	entry.ExpiresAt = expiresAt.UTC()
+	entry.ExpiresAt = expiresAt.UTC().Truncate(time.Microsecond)
 	s.idemp[k] = entry
 	return nil
 }
@@ -401,6 +468,7 @@ func (s *MemoryStore) PruneIdempotency(_ context.Context, expiredBefore time.Tim
 	if limit <= 0 {
 		limit = DefaultPruneLimit
 	}
+	cutoff := expiredBefore.UTC().Truncate(time.Microsecond)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -409,7 +477,7 @@ func (s *MemoryStore) PruneIdempotency(_ context.Context, expiredBefore time.Tim
 		if int(deleted) >= limit {
 			break
 		}
-		if v.ExpiresAt.Before(expiredBefore) {
+		if v.ExpiresAt.Before(cutoff) {
 			delete(s.idemp, k)
 			deleted++
 		}
