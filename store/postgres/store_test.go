@@ -609,3 +609,35 @@ func TestIdempotencyAcquireRetriesOnNoRows(t *testing.T) {
 		t.Fatalf("expected retry success (inserts=2 selects=1), got acquired=%v inserts=%d selects=%d err=%v", res.Acquired, insertCalls, selectCalls, err)
 	}
 }
+
+type fakeSQLStateErr struct {
+	state string
+	msg   string
+}
+
+func (e fakeSQLStateErr) Error() string    { return e.msg }
+func (e fakeSQLStateErr) SQLState() string { return e.state }
+
+type fakeLibPQErr struct {
+	Code string
+	msg  string
+}
+
+func (e *fakeLibPQErr) Error() string { return e.msg }
+
+func TestIsUniqueViolationStructuredPrecedence(t *testing.T) {
+	// Wrapped non-23505 SQLState must NOT match outer "duplicate key" substring.
+	wrappedNonDup := errors.Join(fakeSQLStateErr{state: "22P02", msg: "duplicate key value violates unique constraint"})
+	if isUniqueViolation(wrappedNonDup) {
+		t.Fatal("expected non-23505 SQLState not to match substring fallback")
+	}
+	// lib/pq-style Code:"23505" matches even with non-English message text.
+	if !isUniqueViolation(&fakeLibPQErr{Code: "23505", msg: "clave duplicada"}) {
+		t.Fatal("expected lib/pq Code 23505 to match")
+	}
+	// Typed-nil pointer must not panic.
+	var nilPQ *fakeLibPQErr
+	if isUniqueViolation(nilPQ) {
+		t.Fatal("expected typed-nil error to return false")
+	}
+}

@@ -701,3 +701,59 @@ func TestIdempotencyAcquireRetriesAndTxIsolation(t *testing.T) {
 		}
 	})
 }
+
+type mockZeroNumberErr struct{ Number int }
+
+func (mockZeroNumberErr) Error() string { return "Error 1062: Duplicate entry" }
+
+type mockCodeNumberErr struct {
+	Number uint16
+	msg    string
+}
+
+func (e mockCodeNumberErr) Error() string { return e.msg }
+
+func TestHasMySQLErrorNumberAndChunkedPrune(t *testing.T) {
+	// Zero-value Number: 0 must not shadow real errors or string fallback.
+	if !isDuplicateKeyError(mockZeroNumberErr{Number: 0}) {
+		t.Fatal("expected Number=0 not to suppress duplicate key fallback")
+	}
+	// errors.Join with a non-matching MySQL error followed by 1062/1213 must still match.
+	joinedDup := errors.Join(mockCodeNumberErr{Number: 1406, msg: "data too long"}, mockCodeNumberErr{Number: 1062, msg: "dup"})
+	if !isDuplicateKeyError(joinedDup) {
+		t.Fatal("expected errors.Join containing 1062 to match duplicate key")
+	}
+	joinedDL := errors.Join(mockCodeNumberErr{Number: 1406, msg: "data too long"}, mockCodeNumberErr{Number: 1213, msg: "deadlock"})
+	if !isDeadlockError(joinedDL) {
+		t.Fatal("expected errors.Join containing 1213 to match deadlock")
+	}
+
+	// PruneInbox with > mysqlCompositeDeleteChunkSize keys must issue multiple DELETE chunks.
+	total := mysqlCompositeDeleteChunkSize + 5
+	data := make([][]driver.Value, total)
+	for i := range total {
+		data[i] = []driver.Value{"g", "m-" + time.Now().Format("150405") + "-" + string(rune('a'+(i%26))) + "-" + string(rune('a'+((i/26)%26)))}
+	}
+	var deleteCalls int
+	state := &mockDBState{
+		queryFn: func(_ string, _ []driver.NamedValue, _ bool) (driver.Rows, error) {
+			return &mockRows{cols: []string{"consumer_group", "message_id"}, data: data}, nil
+		},
+		execFn: func(query string, _ []driver.NamedValue, _ bool) (driver.Result, error) {
+			if strings.Contains(query, "DELETE FROM") {
+				deleteCalls++
+				return driver.RowsAffected(1), nil
+			}
+			return driver.RowsAffected(0), nil
+		},
+	}
+	db := newMockSQLDB(t, state)
+	store, _ := New(db)
+	deleted, err := store.Inbox().PruneInbox(context.Background(), time.Now().UTC(), total)
+	if err != nil {
+		t.Fatalf("PruneInbox chunked: %v", err)
+	}
+	if deleteCalls != 2 || deleted != 2 {
+		t.Fatalf("expected 2 chunked DELETE calls and deleted=2, got calls=%d deleted=%d", deleteCalls, deleted)
+	}
+}

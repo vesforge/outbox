@@ -66,12 +66,21 @@ func (s *MemoryStore) Insert(_ context.Context, rec Record) error {
 	if _, exists := s.outbox[rec.ID]; exists {
 		return ErrDuplicateMessageID
 	}
+	rec.Payload = cloneBytes(rec.Payload)
 	if rec.Payload == nil {
 		rec.Payload = []byte{}
-	} else {
-		rec.Payload = cloneBytes(rec.Payload)
 	}
 	rec.Headers = cloneHeaders(rec.Headers)
+	rec.AvailableAt = rec.AvailableAt.UTC().Truncate(time.Microsecond)
+	rec.CreatedAt = rec.CreatedAt.UTC().Truncate(time.Microsecond)
+	if rec.LockedUntil != nil {
+		lu := rec.LockedUntil.UTC().Truncate(time.Microsecond)
+		rec.LockedUntil = &lu
+	}
+	if rec.PublishedAt != nil {
+		pa := rec.PublishedAt.UTC().Truncate(time.Microsecond)
+		rec.PublishedAt = &pa
+	}
 	s.order = append(s.order, rec.ID)
 	s.outbox[rec.ID] = rec
 	return nil
@@ -167,7 +176,7 @@ func (s *MemoryStore) MarkPublished(_ context.Context, id, workerID string, publ
 	rec.LockedBy = ""
 	rec.LockedUntil = nil
 	rec.LastError = ""
-	ts := publishedAt.UTC()
+	ts := publishedAt.UTC().Truncate(time.Microsecond)
 	rec.PublishedAt = &ts
 	s.outbox[id] = rec
 	return nil
@@ -195,7 +204,7 @@ func (s *MemoryStore) MarkFailed(_ context.Context, id, workerID, errMsg string,
 		rec.Status = StatusDead
 	} else {
 		rec.Status = StatusPending
-		rec.AvailableAt = nextAvailableAt.UTC()
+		rec.AvailableAt = nextAvailableAt.UTC().Truncate(time.Microsecond)
 	}
 	s.outbox[id] = rec
 	return nil

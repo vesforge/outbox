@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
@@ -34,11 +35,11 @@ func (o *OutboxStore) Insert(ctx context.Context, rec core.Record) error {
 
 	var lockedUntil any
 	if rec.LockedUntil != nil {
-		lockedUntil = rec.LockedUntil.UTC()
+		lockedUntil = rec.LockedUntil.UTC().Truncate(time.Microsecond)
 	}
 	var publishedAt any
 	if rec.PublishedAt != nil {
-		publishedAt = rec.PublishedAt.UTC()
+		publishedAt = rec.PublishedAt.UTC().Truncate(time.Microsecond)
 	}
 
 	query := fmt.Sprintf(`
@@ -58,11 +59,11 @@ func (o *OutboxStore) Insert(ctx context.Context, rec core.Record) error {
 		string(rec.Status),
 		rec.Attempts,
 		rec.MaxAttempts,
-		rec.AvailableAt.UTC(),
+		rec.AvailableAt.UTC().Truncate(time.Microsecond),
 		lockedUntil,
 		rec.LockedBy,
 		rec.LastError,
-		rec.CreatedAt.UTC(),
+		rec.CreatedAt.UTC().Truncate(time.Microsecond),
 		publishedAt,
 	)
 	if err != nil {
@@ -78,33 +79,65 @@ func isUniqueViolation(err error) bool {
 	if err == nil {
 		return false
 	}
-	return isUniqueViolationWalk(err)
-}
-
-func isUniqueViolationWalk(err error) bool {
-	if err == nil {
+	if rv := reflect.ValueOf(err); rv.Kind() == reflect.Pointer && rv.IsNil() {
 		return false
 	}
-	if sc, ok := err.(interface{ SQLState() string }); ok {
-		return sc.SQLState() == "23505"
-	}
-	if multi, ok := err.(interface{ Unwrap() []error }); ok {
-		for _, sub := range multi.Unwrap() {
-			if isUniqueViolationWalk(sub) {
-				return true
-			}
-		}
-		return false
-	}
-	if next := errors.Unwrap(err); next != nil {
-		if isUniqueViolationWalk(next) {
-			return true
-		}
+	if code, ok := findPGSQLState(err); ok {
+		return code == "23505"
 	}
 	msg := err.Error()
 	return strings.Contains(msg, "SQLSTATE 23505") ||
 		strings.Contains(msg, "(23505)") ||
 		strings.Contains(msg, "duplicate key value violates unique constraint")
+}
+
+func findPGSQLState(err error) (string, bool) {
+	if err == nil {
+		return "", false
+	}
+	rv := reflect.ValueOf(err)
+	if rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			return "", false
+		}
+	}
+	if sc, ok := err.(interface{ SQLState() string }); ok {
+		if code := sc.SQLState(); code != "" {
+			return code, true
+		}
+	}
+	elem := rv
+	if elem.Kind() == reflect.Pointer {
+		elem = elem.Elem()
+	}
+	if elem.Kind() == reflect.Struct {
+		if f := elem.FieldByName("Code"); f.IsValid() && f.Kind() == reflect.String {
+			if code := f.String(); len(code) == 5 {
+				return code, true
+			}
+		}
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		var fallback string
+		for _, sub := range multi.Unwrap() {
+			if code, ok := findPGSQLState(sub); ok {
+				if code == "23505" {
+					return code, true
+				}
+				if fallback == "" {
+					fallback = code
+				}
+			}
+		}
+		if fallback != "" {
+			return fallback, true
+		}
+		return "", false
+	}
+	if next := errors.Unwrap(err); next != nil {
+		return findPGSQLState(next)
+	}
+	return "", false
 }
 
 // ClaimBatch atomically claims up to limit ready records using FOR UPDATE SKIP LOCKED.
@@ -241,7 +274,7 @@ func (o *OutboxStore) MarkPublished(ctx context.Context, id, workerID string, pu
 		WHERE id = $2 AND status = 'processing' AND locked_by = $3
 	`, o.store.tableName("outbox_messages"))
 
-	if _, err := o.store.db.ExecContext(ctx, query, publishedAt.UTC(), id, workerID); err != nil {
+	if _, err := o.store.db.ExecContext(ctx, query, publishedAt.UTC().Truncate(time.Microsecond), id, workerID); err != nil {
 		return fmt.Errorf("postgres: mark published: %w", err)
 	}
 	return nil
@@ -277,7 +310,7 @@ func (o *OutboxStore) MarkFailed(ctx context.Context, id, workerID, errMsg strin
 		    available_at = $2
 		WHERE id = $3 AND status = 'processing' AND locked_by = $4
 	`, table)
-	if _, err := o.store.db.ExecContext(ctx, query, errMsg, nextAvailableAt.UTC(), id, workerID); err != nil {
+	if _, err := o.store.db.ExecContext(ctx, query, errMsg, nextAvailableAt.UTC().Truncate(time.Microsecond), id, workerID); err != nil {
 		return fmt.Errorf("postgres: mark failed for retry: %w", err)
 	}
 	return nil

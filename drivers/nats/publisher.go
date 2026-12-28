@@ -105,6 +105,15 @@ func (p *Publisher) Publish(ctx context.Context, rec core.Record) error {
 	if err := validateSubject(subject); err != nil {
 		return err
 	}
+	if !isValidHeaderValue(rec.ID) {
+		return fmt.Errorf("nats: invalid header value for message id")
+	}
+	if !isValidHeaderValue(rec.Topic) {
+		return fmt.Errorf("nats: invalid header value for topic")
+	}
+	if !isValidHeaderValue(rec.AggregateKey) {
+		return fmt.Errorf("nats: invalid header value for aggregate key")
+	}
 
 	canonMsgID := textproto.CanonicalMIMEHeaderKey(natsgo.MsgIdHdr)
 	canonTopic := textproto.CanonicalMIMEHeaderKey(HeaderOutboxTopic)
@@ -112,7 +121,7 @@ func (p *Publisher) Publish(ctx context.Context, rec core.Record) error {
 
 	headers := make(natsgo.Header, len(rec.Headers)+3)
 	for k, v := range rec.Headers {
-		if !isValidHeaderKey(k) {
+		if !isValidHeaderKey(k) || !isValidHeaderValue(v) {
 			continue
 		}
 		ck := textproto.CanonicalMIMEHeaderKey(k)
@@ -168,6 +177,16 @@ func isValidHeaderKey(key string) bool {
 	for i := 0; i < len(key); i++ {
 		ch := key[i]
 		if ch <= ' ' || ch >= 0x7f || ch == ':' {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidHeaderValue(val string) bool {
+	for i := 0; i < len(val); i++ {
+		ch := val[i]
+		if ch == '\r' || ch == '\n' || ch == 0 {
 			return false
 		}
 	}

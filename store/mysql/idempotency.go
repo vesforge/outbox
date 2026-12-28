@@ -13,7 +13,10 @@ import (
 	"github.com/vesforge/outbox/core"
 )
 
-const maxAcquireAttempts = 8
+const (
+	maxAcquireAttempts           = 8
+	mysqlCompositeDeleteChunkSize = 250
+)
 
 var _ core.IdempotencyStore = (*IdempotencyStore)(nil)
 
@@ -25,9 +28,9 @@ type IdempotencyStore struct {
 // Acquire claims an idempotency key, reclaiming expired rows/leases when safe.
 func (s *IdempotencyStore) Acquire(ctx context.Context, scope, key, requestHash string, now, lockedUntil, expiresAt time.Time) (core.AcquireResult, error) {
 	table := s.store.tableName("idempotency_keys")
-	nowUTC := now.UTC()
-	lockedUTC := lockedUntil.UTC()
-	expiresUTC := expiresAt.UTC()
+	nowUTC := now.UTC().Truncate(time.Microsecond)
+	lockedUTC := lockedUntil.UTC().Truncate(time.Microsecond)
+	expiresUTC := expiresAt.UTC().Truncate(time.Microsecond)
 
 	var (
 		res core.AcquireResult
@@ -214,7 +217,7 @@ func (s *IdempotencyStore) Complete(ctx context.Context, scope, key, lockToken s
 		WHERE scope = ? AND idempotency_key = ? AND status = 'in_progress' AND lock_token = ?
 	`, s.store.tableName("idempotency_keys"))
 
-	if _, err := s.store.db.ExecContext(ctx, query, status, headersJSON, body, expiresAt.UTC(), scope, key, lockToken); err != nil {
+	if _, err := s.store.db.ExecContext(ctx, query, status, headersJSON, body, expiresAt.UTC().Truncate(time.Microsecond), scope, key, lockToken); err != nil {
 		return fmt.Errorf("mysql: complete idempotency key: %w", err)
 	}
 	return nil
@@ -284,32 +287,39 @@ func (s *IdempotencyStore) PruneIdempotency(ctx context.Context, expiredBefore t
 			return tx.Commit()
 		}
 
-		placeholders := make([]string, len(keys))
-		args := make([]any, 0, len(keys)*2+1)
-		for idx, k := range keys {
-			placeholders[idx] = "(?, ?)"
-			args = append(args, k.scope, k.key)
-		}
-		args = append(args, cutoff)
+		var totalDeleted int64
+		for start := 0; start < len(keys); start += mysqlCompositeDeleteChunkSize {
+			end := min(start+mysqlCompositeDeleteChunkSize, len(keys))
+			chunk := keys[start:end]
 
-		delQuery := fmt.Sprintf(`
-			DELETE FROM %s
-			WHERE (scope, idempotency_key) IN (%s)
-			  AND expires_at < ?
-		`, table, strings.Join(placeholders, ", "))
+			placeholders := make([]string, len(chunk))
+			args := make([]any, 0, len(chunk)*2+1)
+			for idx, k := range chunk {
+				placeholders[idx] = "(?, ?)"
+				args = append(args, k.scope, k.key)
+			}
+			args = append(args, cutoff)
 
-		res, err := tx.ExecContext(ctx, delQuery, args...)
-		if err != nil {
-			return fmt.Errorf("mysql: prune idempotency keys: %w", err)
-		}
-		affected, err := res.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("mysql: prune idempotency rows affected: %w", err)
+			delQuery := fmt.Sprintf(`
+				DELETE FROM %s
+				WHERE (scope, idempotency_key) IN (%s)
+				  AND expires_at < ?
+			`, table, strings.Join(placeholders, ", "))
+
+			res, err := tx.ExecContext(ctx, delQuery, args...)
+			if err != nil {
+				return fmt.Errorf("mysql: prune idempotency keys: %w", err)
+			}
+			affected, err := res.RowsAffected()
+			if err != nil {
+				return fmt.Errorf("mysql: prune idempotency rows affected: %w", err)
+			}
+			totalDeleted += affected
 		}
 		if err := tx.Commit(); err != nil {
 			return fmt.Errorf("mysql: commit prune idempotency tx: %w", err)
 		}
-		deleted = affected
+		deleted = totalDeleted
 		return nil
 	})
 	return deleted, err

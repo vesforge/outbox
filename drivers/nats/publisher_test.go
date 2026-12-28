@@ -204,4 +204,30 @@ func TestPublishValidatesSubjectAndSanitizesHeaders(t *testing.T) {
 	if js.lastMsg.Header.Get("good") != "ok" {
 		t.Fatalf("expected good header preserved")
 	}
+
+	// Header value containing CRLF injection must be stripped.
+	if err := pub2.Publish(context.Background(), core.Record{
+		ID:      "id-crlf-val",
+		Topic:   "order.created",
+		Headers: map[string]string{"X-Evil": "ok\r\nNats-Rollup: all", "X-Safe": "clean"},
+	}); err != nil {
+		t.Fatalf("Publish CRLF header value: %v", err)
+	}
+	if _, exists := js.lastMsg.Header["X-Evil"]; exists {
+		t.Fatalf("expected CRLF header value stripped, got %+v", js.lastMsg.Header)
+	}
+	if js.lastMsg.Header.Get("X-Safe") != "clean" {
+		t.Fatalf("expected X-Safe preserved")
+	}
+
+	// CRLF/NUL in ID, Topic, or AggregateKey must return an error.
+	for _, bad := range []core.Record{
+		{ID: "id\r\nNats-Rollup: all", Topic: "order.created"},
+		{ID: "id-1", Topic: "order.created\n"},
+		{ID: "id-2", Topic: "order.created", AggregateKey: "agg\x00key"},
+	} {
+		if err := pub2.Publish(context.Background(), bad); err == nil {
+			t.Fatalf("expected error for invalid header metadata in %+v", bad)
+		}
+	}
 }

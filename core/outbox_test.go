@@ -1,12 +1,14 @@
 package core
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"database/sql"
 	"errors"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1206,4 +1208,62 @@ func TestReleasePendingLeaseFencingAndAvailableAt(t *testing.T) {
 	if rec.Status != StatusPending || rec.Attempts != 1 || !rec.AvailableAt.Equal(origAvail) {
 		t.Fatalf("expected pending attempts=1 origAvail=%v, got status=%s attempts=%d avail=%v", origAvail, rec.Status, rec.Attempts, rec.AvailableAt)
 	}
+}
+
+func TestMemoryStoreSubMicrosecondAndResponseRecorderState(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store := NewMemoryStore()
+	subMicro := time.Date(2026, 12, 28, 12, 0, 0, 700, time.UTC)
+	if err := store.Insert(ctx, Record{
+		ID:          "m-sub",
+		Topic:       "orders",
+		Status:      StatusPending,
+		MaxAttempts: 3,
+		AvailableAt: subMicro,
+		CreatedAt:   subMicro,
+	}); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+	claimed, err := store.ClaimBatch(ctx, "w-1", 1, 10*time.Second, subMicro)
+	if err != nil || len(claimed) != 1 || claimed[0].ID != "m-sub" {
+		t.Fatalf("expected sub-microsecond record claimed at same timestamp, got %+v err=%v", claimed, err)
+	}
+
+	// Failed Hijack must not mark responseRecorder overflowed so fallback write preserves headers/status.
+	rr := httptest.NewRecorder()
+	fh := &failingHijackWriter{ResponseWriter: rr, err: errors.New("hijack unsupported")}
+	rec := &responseRecorder{w: fh, headers: make(http.Header), maxBodyBytes: 64}
+	rec.Header().Set("X-Custom", "yes")
+	rec.WriteHeader(http.StatusAccepted)
+	if _, _, err := rec.Hijack(); err == nil {
+		t.Fatal("expected Hijack error")
+	}
+	if rec.overflowed {
+		t.Fatal("failed Hijack must not set overflowed")
+	}
+	if _, err := rec.Write([]byte("fallback")); err != nil {
+		t.Fatalf("fallback Write: %v", err)
+	}
+	if rec.body.String() != "fallback" || rec.status != http.StatusAccepted || rec.headers.Get("X-Custom") != "yes" {
+		t.Fatalf("unexpected recorder state after failed Hijack: status=%d body=%q headers=%+v", rec.status, rec.body.String(), rec.headers)
+	}
+
+	// Flush must lock wroteHeader so subsequent WriteHeader does not alter status.
+	rrF := httptest.NewRecorder()
+	recF := &responseRecorder{w: rrF, headers: make(http.Header), maxBodyBytes: 64}
+	recF.Flush()
+	recF.WriteHeader(http.StatusTeapot)
+	if !recF.wroteHeader || recF.statusCode() != http.StatusOK || rrF.Code != http.StatusOK {
+		t.Fatalf("expected Flush to lock status 200, got wroteHeader=%v status=%d rrCode=%d", recF.wroteHeader, recF.statusCode(), rrF.Code)
+	}
+}
+
+type failingHijackWriter struct {
+	http.ResponseWriter
+	err error
+}
+
+func (w *failingHijackWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return nil, nil, w.err
 }

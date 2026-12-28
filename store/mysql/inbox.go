@@ -21,6 +21,8 @@ type InboxStore struct {
 // in a single statement so InnoDB acquires an X-lock directly on duplicate keys without
 // S->X lock upgrades. LAST_INSERT_ID distinguishes fresh (0), reclaimed (1), and duplicate (2)
 // under both clientFoundRows=false and clientFoundRows=true.
+// When called inside a caller transaction on a duplicate or expired-reclaim key,
+// LAST_INSERT_ID(1)/(2) overwrites the connection's session LAST_INSERT_ID() value.
 func (i *InboxStore) RecordIfAbsent(ctx context.Context, consumerGroup, messageID, topic string, processedAt, expiresAt time.Time) (bool, error) {
 	table := i.store.tableName("inbox_messages")
 	processedUTC := processedAt.UTC().Truncate(time.Microsecond)
@@ -122,32 +124,39 @@ func (i *InboxStore) PruneInbox(ctx context.Context, expiredBefore time.Time, li
 			return tx.Commit()
 		}
 
-		placeholders := make([]string, len(keys))
-		args := make([]any, 0, len(keys)*2+1)
-		for idx, k := range keys {
-			placeholders[idx] = "(?, ?)"
-			args = append(args, k.group, k.msgID)
-		}
-		args = append(args, cutoff)
+		var totalDeleted int64
+		for start := 0; start < len(keys); start += mysqlCompositeDeleteChunkSize {
+			end := min(start+mysqlCompositeDeleteChunkSize, len(keys))
+			chunk := keys[start:end]
 
-		delQuery := fmt.Sprintf(`
-			DELETE FROM %s
-			WHERE (consumer_group, message_id) IN (%s)
-			  AND expires_at < ?
-		`, table, strings.Join(placeholders, ", "))
+			placeholders := make([]string, len(chunk))
+			args := make([]any, 0, len(chunk)*2+1)
+			for idx, k := range chunk {
+				placeholders[idx] = "(?, ?)"
+				args = append(args, k.group, k.msgID)
+			}
+			args = append(args, cutoff)
 
-		res, err := tx.ExecContext(ctx, delQuery, args...)
-		if err != nil {
-			return fmt.Errorf("mysql: prune inbox messages: %w", err)
-		}
-		affected, err := res.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("mysql: prune inbox rows affected: %w", err)
+			delQuery := fmt.Sprintf(`
+				DELETE FROM %s
+				WHERE (consumer_group, message_id) IN (%s)
+				  AND expires_at < ?
+			`, table, strings.Join(placeholders, ", "))
+
+			res, err := tx.ExecContext(ctx, delQuery, args...)
+			if err != nil {
+				return fmt.Errorf("mysql: prune inbox messages: %w", err)
+			}
+			affected, err := res.RowsAffected()
+			if err != nil {
+				return fmt.Errorf("mysql: prune inbox rows affected: %w", err)
+			}
+			totalDeleted += affected
 		}
 		if err := tx.Commit(); err != nil {
 			return fmt.Errorf("mysql: commit prune inbox tx: %w", err)
 		}
-		deleted = affected
+		deleted = totalDeleted
 		return nil
 	})
 	return deleted, err

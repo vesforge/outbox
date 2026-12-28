@@ -412,6 +412,7 @@ func (r *responseRecorder) Write(p []byte) (int, error) {
 
 func (r *responseRecorder) Flush() {
 	if !r.overflowed {
+		r.wroteHeader = true
 		r.overflowed = true
 		copyHeaders(r.w.Header(), r.headers)
 		r.w.WriteHeader(r.statusCode())
@@ -430,8 +431,11 @@ func (r *responseRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	if !ok {
 		return nil, nil, http.ErrNotSupported
 	}
-	r.overflowed = true
-	return h.Hijack()
+	conn, rw, err := h.Hijack()
+	if err == nil {
+		r.overflowed = true
+	}
+	return conn, rw, err
 }
 
 func (r *responseRecorder) statusCode() int {

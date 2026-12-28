@@ -14,6 +14,8 @@ import (
 
 var _ core.OutboxStore = (*OutboxStore)(nil)
 
+const mysqlDeleteChunkSize = 500
+
 // OutboxStore implements core.OutboxStore for MySQL 8.0+ / MariaDB 10.6+.
 type OutboxStore struct {
 	store *Store
@@ -326,33 +328,40 @@ func (o *OutboxStore) PruneOutbox(ctx context.Context, publishedBefore time.Time
 			return tx.Commit()
 		}
 
-		placeholders := make([]string, len(ids))
-		args := make([]any, 0, len(ids)+1)
-		for i, id := range ids {
-			placeholders[i] = "?"
-			args = append(args, id)
-		}
-		args = append(args, cutoff)
+		var totalDeleted int64
+		for start := 0; start < len(ids); start += mysqlDeleteChunkSize {
+			end := min(start+mysqlDeleteChunkSize, len(ids))
+			chunk := ids[start:end]
 
-		delQuery := fmt.Sprintf(`
-			DELETE FROM %s
-			WHERE id IN (%s)
-			  AND status = 'published'
-			  AND published_at < ?
-		`, table, strings.Join(placeholders, ", "))
+			placeholders := make([]string, len(chunk))
+			args := make([]any, 0, len(chunk)+1)
+			for i, id := range chunk {
+				placeholders[i] = "?"
+				args = append(args, id)
+			}
+			args = append(args, cutoff)
 
-		res, err := tx.ExecContext(ctx, delQuery, args...)
-		if err != nil {
-			return fmt.Errorf("mysql: prune outbox messages: %w", err)
-		}
-		affected, err := res.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("mysql: prune outbox rows affected: %w", err)
+			delQuery := fmt.Sprintf(`
+				DELETE FROM %s
+				WHERE id IN (%s)
+				  AND status = 'published'
+				  AND published_at < ?
+			`, table, strings.Join(placeholders, ", "))
+
+			res, err := tx.ExecContext(ctx, delQuery, args...)
+			if err != nil {
+				return fmt.Errorf("mysql: prune outbox messages: %w", err)
+			}
+			affected, err := res.RowsAffected()
+			if err != nil {
+				return fmt.Errorf("mysql: prune outbox rows affected: %w", err)
+			}
+			totalDeleted += affected
 		}
 		if err := tx.Commit(); err != nil {
 			return fmt.Errorf("mysql: commit prune outbox tx: %w", err)
 		}
-		deleted = affected
+		deleted = totalDeleted
 		return nil
 	})
 	return deleted, err

@@ -126,19 +126,24 @@ func TestMySQLIntegration(t *testing.T) {
 		if _, err := cfrDB.ExecContext(ctx, `CREATE TEMPORARY TABLE it_ai_probe (id INT AUTO_INCREMENT PRIMARY KEY, v INT)`); err != nil {
 			t.Fatalf("create temp table: %v", err)
 		}
-		if _, err := cfrDB.ExecContext(ctx, `INSERT INTO it_ai_probe (v) VALUES (1)`); err != nil {
+		if _, err := cfrDB.ExecContext(ctx, `INSERT INTO it_ai_probe (v) VALUES (1), (2)`); err != nil {
 			t.Fatalf("insert temp table: %v", err)
 		}
 
 		// Fresh insert on same conn must still return true (LastInsertId == 0).
 		ok, err := in.RecordIfAbsent(ctx, "billing", "Msg-B", "order.paid", ts, ts.Add(time.Hour))
 		if err != nil || !ok {
-			t.Fatalf("expected fresh insert true after AUTO_INCREMENT, got %v err=%v", ok, err)
+			t.Fatalf("expected fresh insert true after AUTO_INCREMENT=2, got %v err=%v", ok, err)
 		}
-		// Active duplicate under clientFoundRows=false MUST return false.
+		// Active duplicate under clientFoundRows=false MUST return false (LAST_INSERT_ID == 2).
 		ok, err = in.RecordIfAbsent(ctx, "billing", "Msg-B", "order.paid", ts, ts.Add(time.Hour))
 		if err != nil || ok {
 			t.Fatalf("expected duplicate false under clientFoundRows=false, got %v err=%v", ok, err)
+		}
+		// Fresh insert immediately after duplicate (when LAST_INSERT_ID was 2) must return true.
+		ok, err = in.RecordIfAbsent(ctx, "billing", "Msg-D", "order.paid", ts, ts.Add(time.Hour))
+		if err != nil || !ok {
+			t.Fatalf("expected fresh insert Msg-D true after duplicate (LAST_INSERT_ID=2), got %v err=%v", ok, err)
 		}
 		// Expired reclaim returns true.
 		ok, err = in.RecordIfAbsent(ctx, "billing", "Msg-B", "order.paid", ts.Add(2*time.Hour), ts.Add(3*time.Hour))
