@@ -27,7 +27,7 @@ jobs:
         run: go test -race -count=1 -coverprofile=coverage.out -v ./...
 
       - name: Lint
-        uses: golangci/golangci-lint-action@v7
+        uses: golangci/golangci-lint-action@v9
         with:
           version: v2.13.2
 
@@ -78,7 +78,7 @@ jobs:
         run: go test -race -count=1 -v ./...
 
       - name: Lint
-        uses: golangci/golangci-lint-action@v7
+        uses: golangci/golangci-lint-action@v9
         with:
           version: v2.13.2
           working-directory: drivers/nats
@@ -136,7 +136,7 @@ jobs:
         run: go test -race -v -count=1 ./...
 
       - name: Lint
-        uses: golangci/golangci-lint-action@v7
+        uses: golangci/golangci-lint-action@v9
         with:
           version: v2.13.2
           working-directory: integration
