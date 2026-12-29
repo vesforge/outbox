@@ -7,7 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `core`, `store/postgres`, `store/mysql`: Optional `OutboxDeadLetterStore` with `RequeueDead` (reset attempts, back to pending) and `PruneDead` (delete dead records created before a cutoff).
+- `migrations/postgres`: `0002_narrow_poll_index.sql` narrows `idx_outbox_messages_poll` to `status = 'pending'`; `Migrate` now records applied files in a `schema_migrations` ledger table so each runs once.
+
 ### Changed
+- `core`, `laravel`: Idempotency request hashes now length-prefix (uint64 big-endian) the method, path, query, and body so a NUL byte in a decoded path can no longer collide with a different request; stored request hashes from earlier pre-release builds will not match. `Idempotency-Key` handling now uses all header values (multiple values or an explicitly empty value return `400`), `ScopeFunc` security guidance was documented, and request bodies larger than `MaxBodyBytes` are rejected early from `Content-Length`.
+- `core`: Added `WithPublishTimeout`; publish contexts are bounded by the record lease; `Relayer.Run` only skips the poll wait after an error-free full batch; publisher panics include a short stack; `WithBackoff` raises the maximum when it is below the base.
+- `store/postgres`, `store/mysql`: `ClaimBatch` bounds its `NOT IN` / `IN` lists (500 ids per chunk); `findPGSQLState` prefers `SQLState()` over reflective `Code` fields.
+- `laravel`: `Idempotency` reuses the dialect store per connection pool instead of building one per request; an empty 200/201/202 response is cached when it sets `Content-Length: 0`.
+- `store/mysql`: Idempotency acquire runs in `READ COMMITTED`. `store/postgres`: scanned timestamps are normalized to UTC.
 - `core`: Added fencing `LockToken` (`GenerateLockToken`) on `IdempotencyStore.Complete` and `Release` so stale workers cannot overwrite or clear reclaimed locks; added `DefaultPruneLimit = 1000` when prune limits are `<= 0`.
 - `core`: Enforced SQL identifier length limits in `ValidateSQLIdentifier` (63 bytes) and `ValidateTablePrefix` (20 bytes); rejected typed-nil `DBTX` interfaces and `nil` contexts in `WithTx` and `TxFromContext`.
 - `core`: Made UUIDv7-style ID generation strictly monotonic per instance with a mutex-guarded 12-bit sub-millisecond counter and negative-timestamp clamping.

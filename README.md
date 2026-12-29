@@ -49,6 +49,12 @@ Ensure your MySQL/MariaDB DSN includes `?parseTime=true&loc=UTC` so `DATETIME(6)
 
 ### HTTP Idempotency Middleware
 
+> **Security:** on authenticated routes `ScopeFunc` **MUST** include the tenant or
+> user identity (e.g. `"user:42 POST /orders"`), and the middleware **MUST** run
+> after authentication. The default scope (method + path) is shared by all callers,
+> so without an identity component different users reusing the same
+> `Idempotency-Key` and payload would receive each other's cached responses.
+
 ```go
 handler := core.HTTPMiddleware(core.IdempotencyConfig{
     Store:        pgStore.Idempotency(),

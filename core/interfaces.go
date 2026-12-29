@@ -76,3 +76,16 @@ type IdempotencyStore interface {
 type Publisher interface {
 	Publish(ctx context.Context, rec Record) error
 }
+
+// OutboxDeadLetterStore is an optional extension for operating on dead-lettered
+// records (StatusDead).
+type OutboxDeadLetterStore interface {
+	// RequeueDead moves a dead record back to pending with attempts reset to
+	// zero and availableAt as its next delivery time. It returns
+	// ErrRecordNotFound when id does not refer to a dead record.
+	RequeueDead(ctx context.Context, id string, availableAt time.Time) error
+
+	// PruneDead deletes up to limit dead records created before createdBefore
+	// and returns the number removed. A non-positive limit uses DefaultPruneLimit.
+	PruneDead(ctx context.Context, createdBefore time.Time, limit int) (int64, error)
+}

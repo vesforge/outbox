@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 
 	"go.laravel.com/db"
 
@@ -58,15 +59,6 @@ func safeResolveDB(ctx context.Context, connection string) (conn *db.DB, err err
 	return conn, nil
 }
 
-// TxExtractor returns a core.TxExtractor that reads the active transaction from
-// go.laravel.com/db contexts. When ctx carries no active transaction or database
-// handle, it returns nil so the store falls back to its underlying *sql.DB pool.
-//
-// Passing an empty connection binds to whichever active transaction is on ctx
-// (including transactions wrapped with (*db.DB).AsCommitted such as
-// laraveltest.RefreshDatabase). Callers mixing multiple database connections
-// should prefer StoresFromContext, which scopes transaction extraction to the
-// resolved connection pool.
 func isTransactionHandle(ctx context.Context, conn *db.DB) bool {
 	if conn == nil {
 		return false
@@ -77,6 +69,15 @@ func isTransactionHandle(ctx context.Context, conn *db.DB) bool {
 	return db.From(db.Outside(conn.Context(ctx))) != conn
 }
 
+// TxExtractor returns a core.TxExtractor that reads the active transaction from
+// go.laravel.com/db contexts. When ctx carries no active transaction or database
+// handle, it returns nil so the store falls back to its underlying *sql.DB pool.
+//
+// Passing an empty connection binds to whichever active transaction is on ctx
+// (including transactions wrapped with (*db.DB).AsCommitted such as
+// laraveltest.RefreshDatabase). Callers mixing multiple database connections
+// should prefer StoresFromContext, which scopes transaction extraction to the
+// resolved connection pool.
 func TxExtractor(connection string) core.TxExtractor {
 	return func(ctx context.Context) core.DBTX {
 		if tx, ok := core.TxFromContext(ctx); ok {
@@ -101,6 +102,7 @@ func StoresFromContext(ctx context.Context, cfg Config) (*Stores, error) {
 		return nil, err
 	}
 
+	basePool := baseConn.Pool()
 	extractor := func(callCtx context.Context) core.DBTX {
 		if tx, ok := core.TxFromContext(callCtx); ok {
 			return tx
@@ -109,7 +111,7 @@ func StoresFromContext(ctx context.Context, cfg Config) (*Stores, error) {
 		if err != nil || callConn == nil || !isTransactionHandle(callCtx, callConn) {
 			return nil
 		}
-		if callConn.Pool() != baseConn.Pool() {
+		if callConn.Pool() != basePool {
 			return nil
 		}
 		return callConn
@@ -137,6 +139,9 @@ func StoresFromContext(ctx context.Context, cfg Config) (*Stores, error) {
 		}, nil
 
 	case db.MySQL, db.MariaDB:
+		if err := core.ValidateSQLIdentifier(cfg.Schema); err != nil {
+			return nil, err
+		}
 		opts := []mysql.Option{
 			mysql.WithTxExtractor(extractor),
 		}
@@ -156,6 +161,34 @@ func StoresFromContext(ctx context.Context, cfg Config) (*Stores, error) {
 	default:
 		return nil, fmt.Errorf("%w: %v", ErrUnsupportedDialect, baseConn.Dialect())
 	}
+}
+
+type idempotencyCacheKey struct {
+	pool                       any
+	connection, schema, prefix string
+}
+
+var idempotencyStoreCache sync.Map // idempotencyCacheKey -> core.IdempotencyStore
+
+// cachedIdempotencyStore resolves the idempotency store for the request's
+// connection pool, building the dialect stores once per (pool, config) instead
+// of on every request. Stores keep no per-request state: transaction extraction
+// is resolved from the call context.
+func cachedIdempotencyStore(ctx context.Context, cfg Config) (core.IdempotencyStore, error) {
+	conn, err := safeResolveDB(ctx, cfg.Connection)
+	if err != nil {
+		return nil, err
+	}
+	key := idempotencyCacheKey{pool: conn.Pool(), connection: cfg.Connection, schema: cfg.Schema, prefix: cfg.TablePrefix}
+	if v, ok := idempotencyStoreCache.Load(key); ok {
+		return v.(core.IdempotencyStore), nil
+	}
+	stores, err := StoresFromContext(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	v, _ := idempotencyStoreCache.LoadOrStore(key, stores.Idempotency())
+	return v.(core.IdempotencyStore), nil
 }
 
 func migrateFromContext(ctx context.Context, cfg Config) error {
@@ -179,6 +212,9 @@ func migrateFromContext(ctx context.Context, cfg Config) error {
 		return st.Migrate(ctx)
 
 	case db.MySQL, db.MariaDB:
+		if err := core.ValidateSQLIdentifier(cfg.Schema); err != nil {
+			return err
+		}
 		var opts []mysql.Option
 		if cfg.TablePrefix != "" {
 			opts = append(opts, mysql.WithTablePrefix(cfg.TablePrefix))

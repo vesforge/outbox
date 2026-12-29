@@ -111,8 +111,23 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("postgres: read embedded migrations: %w", err)
 	}
+
+	// Track applied migrations so non-idempotent-in-cost steps (such as dropping
+	// and rebuilding an index) run once instead of on every Migrate call.
+	ledger := s.tableName("schema_migrations")
+	if _, err := s.db.ExecContext(ctx, fmt.Sprintf(
+		"CREATE TABLE IF NOT EXISTS %s (name VARCHAR(255) PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW())", ledger)); err != nil {
+		return fmt.Errorf("postgres: create migrations ledger: %w", err)
+	}
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") {
+			continue
+		}
+		applied, err := s.migrationApplied(ctx, ledger, entry.Name())
+		if err != nil {
+			return err
+		}
+		if applied {
 			continue
 		}
 		raw, err := fs.ReadFile(migrations.PostgresFS, "postgres/"+entry.Name())
@@ -125,8 +140,25 @@ func (s *Store) Migrate(ctx context.Context) error {
 				return fmt.Errorf("postgres: apply migration %s: %w", entry.Name(), err)
 			}
 		}
+		if _, err := s.db.ExecContext(ctx, fmt.Sprintf(
+			"INSERT INTO %s (name) VALUES ($1) ON CONFLICT (name) DO NOTHING", ledger), entry.Name()); err != nil {
+			return fmt.Errorf("postgres: record migration %s: %w", entry.Name(), err)
+		}
 	}
 	return nil
+}
+
+func (s *Store) migrationApplied(ctx context.Context, ledger, name string) (bool, error) {
+	rows, err := s.db.QueryContext(ctx, fmt.Sprintf("SELECT 1 FROM %s WHERE name = $1", ledger), name)
+	if err != nil {
+		return false, fmt.Errorf("postgres: check migration %s: %w", name, err)
+	}
+	defer func() { _ = rows.Close() }()
+	found := rows.Next()
+	if err := rows.Err(); err != nil {
+		return false, fmt.Errorf("postgres: check migration %s: %w", name, err)
+	}
+	return found, nil
 }
 
 func (s *Store) txOrDB(ctx context.Context) core.DBTX {
@@ -156,6 +188,13 @@ func (s *Store) tableName(base string) string {
 	return name
 }
 
+func (s *Store) qualifiedIndexName(base string) string {
+	if s.schema != "" {
+		return quoteIdent(s.schema) + "." + s.indexName(base)
+	}
+	return s.indexName(base)
+}
+
 func (s *Store) indexName(base string) string {
 	return quoteIdent(s.normalizedPrefix() + base)
 }
@@ -172,6 +211,7 @@ func (s *Store) rewriteSQL(sqlText string) string {
 		"EXISTS outbox_messages ", "EXISTS "+s.tableName("outbox_messages")+" ",
 		"EXISTS inbox_messages ", "EXISTS "+s.tableName("inbox_messages")+" ",
 		"EXISTS idempotency_keys ", "EXISTS "+s.tableName("idempotency_keys")+" ",
+		"DROP INDEX IF EXISTS idx_outbox_messages_poll", "DROP INDEX IF EXISTS "+s.qualifiedIndexName("idx_outbox_messages_poll"),
 		"idx_outbox_messages_poll", s.indexName("idx_outbox_messages_poll"),
 		"idx_outbox_messages_lease", s.indexName("idx_outbox_messages_lease"),
 		"idx_outbox_messages_published_at", s.indexName("idx_outbox_messages_published_at"),

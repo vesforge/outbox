@@ -5,10 +5,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"strings"
@@ -29,6 +31,13 @@ const (
 var errBodyTooLarge = errors.New("request body exceeds maximum allowed size")
 
 // IdempotencyConfig configures HTTPMiddleware.
+//
+// SECURITY: on authenticated routes ScopeFunc MUST include the tenant or user
+// identity (for example "user:42 POST /orders"), and the middleware MUST run
+// after authentication so that identity is available. The default scope
+// (method + path) is shared by every caller; without an identity component,
+// two users sending the same Idempotency-Key and payload would receive each
+// other's cached responses.
 type IdempotencyConfig struct {
 	Store                IdempotencyStore
 	HeaderName           string
@@ -100,8 +109,8 @@ func HTTPMiddleware(rawCfg IdempotencyConfig) func(http.Handler) http.Handler {
 				return
 			}
 
-			rawKey := r.Header.Get(cfg.HeaderName)
-			if rawKey == "" {
+			keyVals := r.Header.Values(cfg.HeaderName)
+			if len(keyVals) == 0 {
 				if cfg.RequireKey {
 					http.Error(w, "missing "+cfg.HeaderName+" header", http.StatusBadRequest)
 					return
@@ -109,7 +118,11 @@ func HTTPMiddleware(rawCfg IdempotencyConfig) func(http.Handler) http.Handler {
 				next.ServeHTTP(w, r)
 				return
 			}
-			key := strings.TrimSpace(rawKey)
+			if len(keyVals) > 1 {
+				http.Error(w, "multiple "+cfg.HeaderName+" headers", http.StatusBadRequest)
+				return
+			}
+			key := strings.TrimSpace(keyVals[0])
 			if !isValidIdempotencyKey(key) {
 				http.Error(w, "invalid "+cfg.HeaderName+" header", http.StatusBadRequest)
 				return
@@ -238,13 +251,16 @@ func normalizeScope(scope string) string {
 
 func hashRequest(method, path, rawQuery string, body []byte) string {
 	h := sha256.New()
-	_, _ = h.Write([]byte(method))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(path))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(rawQuery))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write(body)
+	var n [8]byte
+	write := func(b []byte) {
+		binary.BigEndian.PutUint64(n[:], uint64(len(b)))
+		_, _ = h.Write(n[:])
+		_, _ = h.Write(b)
+	}
+	write([]byte(method))
+	write([]byte(path))
+	write([]byte(rawQuery))
+	write(body)
 	return hex.EncodeToString(h.Sum(nil))
 }
 
@@ -266,13 +282,20 @@ func isSafeMethod(method string) bool {
 }
 
 func readAndRestoreBody(r *http.Request, maxBytes int64) ([]byte, error) {
-	if r.Body == nil {
+	if r.Body == nil || r.Body == http.NoBody {
 		return nil, nil
+	}
+	if r.ContentLength > maxBytes {
+		return nil, errBodyTooLarge
 	}
 	orig := r.Body
 	defer func() { _ = orig.Close() }()
 
-	limited := io.LimitReader(orig, maxBytes+1)
+	limit := maxBytes
+	if limit < math.MaxInt64 {
+		limit++
+	}
+	limited := io.LimitReader(orig, limit)
 	data, err := io.ReadAll(limited)
 	if err != nil {
 		return nil, err
@@ -292,13 +315,17 @@ func replayResponse(w http.ResponseWriter, entry IdempotencyEntry) {
 		status = http.StatusOK
 	}
 	w.WriteHeader(status)
-	_, _ = w.Write(entry.ResponseBody)
+	if len(entry.ResponseBody) > 0 {
+		_, _ = w.Write(entry.ResponseBody)
+	}
 }
 
 func writeRecordedResponse(w http.ResponseWriter, rec *responseRecorder) {
 	copyHeaders(w.Header(), rec.headers)
 	w.WriteHeader(rec.statusCode())
-	_, _ = w.Write(rec.body.Bytes())
+	if rec.body.Len() > 0 {
+		_, _ = w.Write(rec.body.Bytes())
+	}
 }
 
 func copyHeaders(dst, src http.Header) {
@@ -308,7 +335,7 @@ func copyHeaders(dst, src http.Header) {
 			dst[ck] = append(dst[ck], vals...)
 			continue
 		}
-		dst[k] = append([]string(nil), vals...)
+		dst[ck] = append([]string(nil), vals...)
 	}
 }
 

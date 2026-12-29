@@ -12,7 +12,12 @@ import (
 	"github.com/vesforge/outbox/core"
 )
 
-var _ core.OutboxStore = (*OutboxStore)(nil)
+var (
+	_ core.OutboxStore           = (*OutboxStore)(nil)
+	_ core.OutboxFencedStore     = (*OutboxStore)(nil)
+	_ core.OutboxReleaseStore    = (*OutboxStore)(nil)
+	_ core.OutboxDeadLetterStore = (*OutboxStore)(nil)
+)
 
 const mysqlDeleteChunkSize = 500
 
@@ -149,12 +154,7 @@ func (o *OutboxStore) ClaimBatch(ctx context.Context, workerID string, limit int
 			return records[i].ID < records[j].ID
 		})
 
-		placeholders := make([]string, len(records))
-		args := make([]any, 0, len(records)+2)
-		args = append(args, workerID, leaseEnd)
 		for i := range records {
-			placeholders[i] = "?"
-			args = append(args, records[i].ID)
 			records[i].Status = core.StatusProcessing
 			records[i].Attempts++
 			records[i].LockedBy = workerID
@@ -162,17 +162,27 @@ func (o *OutboxStore) ClaimBatch(ctx context.Context, workerID string, limit int
 			records[i].LockedUntil = &until
 		}
 
-		updateQuery := fmt.Sprintf(`
-			UPDATE %s
-			SET status = 'processing',
-			    attempts = attempts + 1,
-			    locked_by = ?,
-			    locked_until = ?
-			WHERE id IN (%s)
-		`, table, strings.Join(placeholders, ", "))
+		for start := 0; start < len(records); start += mysqlDeleteChunkSize {
+			end := min(start+mysqlDeleteChunkSize, len(records))
+			placeholders := make([]string, 0, end-start)
+			args := make([]any, 0, end-start+2)
+			args = append(args, workerID, leaseEnd)
+			for _, rec := range records[start:end] {
+				placeholders = append(placeholders, "?")
+				args = append(args, rec.ID)
+			}
+			updateQuery := fmt.Sprintf(`
+				UPDATE %s
+				SET status = 'processing',
+				    attempts = attempts + 1,
+				    locked_by = ?,
+				    locked_until = ?
+				WHERE id IN (%s)
+			`, table, strings.Join(placeholders, ", "))
 
-		if _, err := tx.ExecContext(ctx, updateQuery, args...); err != nil {
-			return fmt.Errorf("mysql: mark batch processing: %w", err)
+			if _, err := tx.ExecContext(ctx, updateQuery, args...); err != nil {
+				return fmt.Errorf("mysql: mark batch processing: %w", err)
+			}
 		}
 		if err := tx.Commit(); err != nil {
 			return fmt.Errorf("mysql: commit claim tx: %w", err)
@@ -488,4 +498,54 @@ func marshalHeaders(h map[string]string) ([]byte, error) {
 		return []byte("{}"), nil
 	}
 	return json.Marshal(h)
+}
+
+// RequeueDead moves a dead record back to pending with attempts reset.
+func (o *OutboxStore) RequeueDead(ctx context.Context, id string, availableAt time.Time) error {
+	query := fmt.Sprintf(`
+		UPDATE %s
+		SET status = 'pending',
+		    attempts = 0,
+		    available_at = ?,
+		    locked_by = '',
+		    locked_until = NULL
+		WHERE id = ? AND status = 'dead'
+	`, o.store.tableName("outbox_messages"))
+
+	res, err := o.store.db.ExecContext(ctx, query, availableAt.UTC().Truncate(time.Microsecond), id)
+	if err != nil {
+		return fmt.Errorf("mysql: requeue dead: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("mysql: requeue dead rows affected: %w", err)
+	}
+	if n == 0 {
+		return core.ErrRecordNotFound
+	}
+	return nil
+}
+
+// PruneDead deletes up to limit dead records created before createdBefore.
+func (o *OutboxStore) PruneDead(ctx context.Context, createdBefore time.Time, limit int) (int64, error) {
+	if limit <= 0 {
+		limit = core.DefaultPruneLimit
+	}
+	query := fmt.Sprintf(`
+		DELETE FROM %s
+		WHERE status = 'dead' AND created_at < ?
+		ORDER BY created_at ASC, id ASC
+		LIMIT ?
+	`, o.store.tableName("outbox_messages"))
+
+	var deleted int64
+	err := retryDeadlock(ctx, func() error {
+		res, err := o.store.db.ExecContext(ctx, query, createdBefore.UTC().Truncate(time.Microsecond), limit)
+		if err != nil {
+			return fmt.Errorf("mysql: prune dead: %w", err)
+		}
+		deleted, err = res.RowsAffected()
+		return err
+	})
+	return deleted, err
 }

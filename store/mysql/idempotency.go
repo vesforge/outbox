@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	maxAcquireAttempts           = 8
+	maxAcquireAttempts            = 8
 	mysqlCompositeDeleteChunkSize = 250
 )
 
@@ -99,7 +99,7 @@ func (s *IdempotencyStore) acquireAttempt(ctx context.Context, table, scope, key
 		return core.AcquireResult{}, fmt.Errorf("mysql: insert idempotency key: %w", err)
 	}
 
-	tx, err := s.store.db.BeginTx(ctx, nil)
+	tx, err := s.store.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return core.AcquireResult{}, fmt.Errorf("mysql: begin idempotency tx: %w", err)
 	}

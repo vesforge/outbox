@@ -134,6 +134,9 @@ func (s *IdempotencyStore) acquireAttempt(ctx context.Context, table, scope, key
 		entry.ResponseHeaders = hdr
 	}
 
+	entry.LockedUntil = entry.LockedUntil.UTC()
+	entry.ExpiresAt = entry.ExpiresAt.UTC()
+
 	expired := !entry.ExpiresAt.After(nowUTC)
 	if !expired && entry.RequestHash != requestHash {
 		if err := tx.Commit(); err != nil {

@@ -160,9 +160,10 @@ func TestMigrateRewritesAndSplitsStatements(t *testing.T) {
 	if err := store.Migrate(context.Background()); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
-	// 1 CREATE SCHEMA + 3 CREATE TABLE + 5 CREATE INDEX = 9 statements.
-	if len(state.queries) != 9 {
-		t.Fatalf("expected 9 statements (schema + 3 tables + 5 indexes), got %d", len(state.queries))
+	// schema + ledger table + 0001 (check + 3 tables + 5 indexes + record)
+	// + 0002 (check + drop + create index + record) = 16 statements.
+	if len(state.queries) != 16 {
+		t.Fatalf("expected 16 statements, got %d", len(state.queries))
 	}
 	if !strings.Contains(state.queries[0].query, `CREATE SCHEMA IF NOT EXISTS "logistics"`) {
 		t.Fatalf("unexpected schema query: %s", state.queries[0].query)
@@ -177,7 +178,11 @@ func TestMigrateRewritesAndSplitsStatements(t *testing.T) {
 		!strings.Contains(joined, "lock_token") {
 		t.Fatalf("expected quoted rewritten table/index names and lock_token, got:\n%s", joined)
 	}
-	if strings.Contains(joined, `"logistics"."shp_idx_`) {
+	if !strings.Contains(joined, `DROP INDEX IF EXISTS "logistics"."shp_idx_outbox_messages_poll"`) ||
+		!strings.Contains(joined, "WHERE status = 'pending'") {
+		t.Fatalf("expected qualified DROP INDEX and narrowed poll index, got:\n%s", joined)
+	}
+	if strings.Contains(strings.ReplaceAll(joined, `DROP INDEX IF EXISTS "logistics"."shp_idx_`, ""), `"logistics"."shp_idx_`) {
 		t.Fatalf("index name must not include schema prefix in postgres:\n%s", joined)
 	}
 }

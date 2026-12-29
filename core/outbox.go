@@ -11,6 +11,7 @@ import (
 	"maps"
 	"math"
 	randv2 "math/rand/v2"
+	"runtime/debug"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -194,6 +195,20 @@ func WithBackoff(base, maxDelay time.Duration) RelayerOption {
 		if maxDelay > 0 {
 			r.maxBackoff = maxDelay
 		}
+		if r.maxBackoff < r.baseBackoff {
+			r.maxBackoff = r.baseBackoff
+		}
+	}
+}
+
+// WithPublishTimeout bounds each Publisher.Publish call. The effective bound is
+// the smaller of d and the time remaining on the record's lease. Non-positive
+// values leave only the lease bound in place.
+func WithPublishTimeout(d time.Duration) RelayerOption {
+	return func(r *Relayer) {
+		if d > 0 {
+			r.publishTimeout = d
+		}
 	}
 }
 
@@ -240,18 +255,19 @@ func WithJitter(fraction float64) RelayerOption {
 
 // Relayer polls pending outbox records and delivers them to a Publisher.
 type Relayer struct {
-	store         OutboxStore
-	publisher     Publisher
-	clock         Clock
-	workerID      string
-	batchSize     int
-	pollInterval  time.Duration
-	leaseDuration time.Duration
-	baseBackoff   time.Duration
-	maxBackoff    time.Duration
-	jitter        float64
-	errorHandler  func(error)
-	logger        *slog.Logger
+	store          OutboxStore
+	publisher      Publisher
+	clock          Clock
+	workerID       string
+	batchSize      int
+	pollInterval   time.Duration
+	leaseDuration  time.Duration
+	baseBackoff    time.Duration
+	maxBackoff     time.Duration
+	jitter         float64
+	publishTimeout time.Duration
+	errorHandler   func(error)
+	logger         *slog.Logger
 }
 
 // NewRelayer constructs a Relayer worker.
@@ -401,10 +417,41 @@ func truncateUTF8(s string, maxBytes int) string {
 func (r *Relayer) safePublish(ctx context.Context, rec Record) (err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			err = fmt.Errorf("outbox: publisher panic: %v", recovered)
+			err = fmt.Errorf("outbox: publisher panic: %v\n%s", recovered, panicStackSummary())
 		}
 	}()
+	timeout := r.publishTimeout
+	if rec.LockedUntil != nil {
+		if remaining := rec.LockedUntil.Sub(r.clock.Now()); remaining > 0 && (timeout <= 0 || remaining < timeout) {
+			timeout = remaining
+		}
+	}
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
 	return r.publisher.Publish(ctx, rec)
+}
+
+func panicStackSummary() string {
+	const maxStack = 1024
+	stack := string(debug.Stack())
+	if len(stack) > maxStack {
+		stack = truncateUTF8(stack, maxStack) + "..."
+	}
+	return stack
+}
+
+func flattenErrors(err error) []error {
+	if j, ok := err.(interface{ Unwrap() []error }); ok {
+		var out []error
+		for _, e := range j.Unwrap() {
+			out = append(out, flattenErrors(e)...)
+		}
+		return out
+	}
+	return []error{err}
 }
 
 func (r *Relayer) reportError(err error) {
@@ -435,12 +482,17 @@ func (r *Relayer) Run(ctx context.Context) error {
 		}
 		processed, err := r.PollOnce(ctx)
 		if err != nil {
+			for _, e := range flattenErrors(err) {
+				if errors.Is(e, context.Canceled) || errors.Is(e, context.DeadlineExceeded) {
+					continue
+				}
+				r.reportError(e)
+			}
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			r.reportError(err)
 		}
-		if processed == r.batchSize && ctx.Err() == nil {
+		if err == nil && processed == r.batchSize && ctx.Err() == nil {
 			continue
 		}
 

@@ -35,9 +35,12 @@ type MemoryStore struct {
 }
 
 var (
-	_ OutboxStore      = (*MemoryStore)(nil)
-	_ InboxStore       = (*MemoryStore)(nil)
-	_ IdempotencyStore = (*MemoryStore)(nil)
+	_ OutboxStore           = (*MemoryStore)(nil)
+	_ InboxStore            = (*MemoryStore)(nil)
+	_ IdempotencyStore      = (*MemoryStore)(nil)
+	_ OutboxFencedStore     = (*MemoryStore)(nil)
+	_ OutboxReleaseStore    = (*MemoryStore)(nil)
+	_ OutboxDeadLetterStore = (*MemoryStore)(nil)
 )
 
 // NewMemoryStore initializes a new MemoryStore.
@@ -495,4 +498,50 @@ func cloneEntryPublic(e IdempotencyEntry) IdempotencyEntry {
 	e = cloneEntry(e)
 	e.LockToken = ""
 	return e
+}
+
+// RequeueDead moves a dead record back to pending with attempts reset.
+func (s *MemoryStore) RequeueDead(_ context.Context, id string, availableAt time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rec, ok := s.outbox[id]
+	if !ok || rec.Status != StatusDead {
+		return ErrRecordNotFound
+	}
+	rec.Status = StatusPending
+	rec.Attempts = 0
+	rec.AvailableAt = availableAt.UTC().Truncate(time.Microsecond)
+	rec.LockedBy = ""
+	rec.LockedUntil = nil
+	s.outbox[id] = rec
+	return nil
+}
+
+// PruneDead removes up to limit dead records created before createdBefore.
+func (s *MemoryStore) PruneDead(_ context.Context, createdBefore time.Time, limit int) (int64, error) {
+	if limit <= 0 {
+		limit = DefaultPruneLimit
+	}
+	cutoff := createdBefore.UTC().Truncate(time.Microsecond)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var deleted int64
+	kept := s.order[:0]
+	for _, id := range s.order {
+		rec, ok := s.outbox[id]
+		if !ok {
+			continue
+		}
+		if int(deleted) < limit && rec.Status == StatusDead && rec.CreatedAt.Before(cutoff) {
+			delete(s.outbox, id)
+			deleted++
+			continue
+		}
+		kept = append(kept, id)
+	}
+	clear(s.order[len(kept):])
+	s.order = kept
+	return deleted, nil
 }

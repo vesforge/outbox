@@ -79,6 +79,12 @@ err := db.Transaction(ctx, func(txCtx context.Context) error {
 
 ### 4. HTTP Idempotency Middleware
 
+> **Security:** on authenticated routes `ScopeFunc` **MUST** include the tenant or
+> user identity (e.g. `"user:42 POST /orders"`), and the middleware **MUST** run
+> after authentication. The default scope (method + path) is shared by all callers,
+> so without an identity component different users reusing the same
+> `Idempotency-Key` and payload would receive each other's cached responses.
+
 ```go
 route.Middleware(bootstrap.Outbox.Middleware()).
 	Post("/api/v1/shipments", shipments.Store)

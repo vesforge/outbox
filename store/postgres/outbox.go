@@ -14,7 +14,12 @@ import (
 	"github.com/vesforge/outbox/core"
 )
 
-var _ core.OutboxStore = (*OutboxStore)(nil)
+var (
+	_ core.OutboxStore           = (*OutboxStore)(nil)
+	_ core.OutboxFencedStore     = (*OutboxStore)(nil)
+	_ core.OutboxReleaseStore    = (*OutboxStore)(nil)
+	_ core.OutboxDeadLetterStore = (*OutboxStore)(nil)
+)
 
 // OutboxStore implements core.OutboxStore for PostgreSQL.
 type OutboxStore struct {
@@ -75,6 +80,8 @@ func (o *OutboxStore) Insert(ctx context.Context, rec core.Record) error {
 	return nil
 }
 
+const excludeChunkSize = 500
+
 func isUniqueViolation(err error) bool {
 	if err == nil {
 		return false
@@ -91,7 +98,17 @@ func isUniqueViolation(err error) bool {
 		strings.Contains(msg, "duplicate key value violates unique constraint")
 }
 
+// findPGSQLState extracts a SQLSTATE from err. Errors exposing SQLState() are
+// preferred across the whole error tree; the reflective Code-field fallback is
+// only consulted when no error in the tree implements SQLState().
 func findPGSQLState(err error) (string, bool) {
+	if code, ok := findPGSQLStateWalk(err, false); ok {
+		return code, true
+	}
+	return findPGSQLStateWalk(err, true)
+}
+
+func findPGSQLStateWalk(err error, useCode bool) (string, bool) {
 	if err == nil {
 		return "", false
 	}
@@ -110,7 +127,7 @@ func findPGSQLState(err error) (string, bool) {
 	if elem.Kind() == reflect.Pointer {
 		elem = elem.Elem()
 	}
-	if elem.Kind() == reflect.Struct {
+	if useCode && elem.Kind() == reflect.Struct {
 		if f := elem.FieldByName("Code"); f.IsValid() && f.Kind() == reflect.String {
 			if code := f.String(); len(code) == 5 {
 				return code, true
@@ -120,7 +137,7 @@ func findPGSQLState(err error) (string, bool) {
 	if multi, ok := err.(interface{ Unwrap() []error }); ok {
 		var fallback string
 		for _, sub := range multi.Unwrap() {
-			if code, ok := findPGSQLState(sub); ok {
+			if code, ok := findPGSQLStateWalk(sub, useCode); ok {
 				if code == "23505" {
 					return code, true
 				}
@@ -135,7 +152,7 @@ func findPGSQLState(err error) (string, bool) {
 		return "", false
 	}
 	if next := errors.Unwrap(err); next != nil {
-		return findPGSQLState(next)
+		return findPGSQLStateWalk(next, useCode)
 	}
 	return "", false
 }
@@ -189,13 +206,20 @@ func (o *OutboxStore) ClaimBatch(ctx context.Context, workerID string, limit int
 	if remaining := limit - len(records); remaining > 0 {
 		args := []any{nowUTC, remaining, workerID, leaseEnd}
 		excludeClause := ""
+		// Exclude rows already claimed above; long lists are split into several
+		// bounded NOT IN clauses.
 		if len(records) > 0 {
-			placeholders := make([]string, len(records))
-			for i, rec := range records {
-				placeholders[i] = fmt.Sprintf("$%d", len(args)+1)
-				args = append(args, rec.ID)
+			var clauses []string
+			for start := 0; start < len(records); start += excludeChunkSize {
+				end := min(start+excludeChunkSize, len(records))
+				placeholders := make([]string, 0, end-start)
+				for _, rec := range records[start:end] {
+					placeholders = append(placeholders, fmt.Sprintf("$%d", len(args)+1))
+					args = append(args, rec.ID)
+				}
+				clauses = append(clauses, "AND id NOT IN ("+strings.Join(placeholders, ", ")+")")
 			}
-			excludeClause = "AND id NOT IN (" + strings.Join(placeholders, ", ") + ")"
+			excludeClause = strings.Join(clauses, " ")
 		}
 		leaseQuery := fmt.Sprintf(`
 			WITH next_batch AS (
@@ -456,6 +480,8 @@ func scanRecord(rows *sql.Rows) (core.Record, error) {
 	if err != nil {
 		return core.Record{}, err
 	}
+	rec.AvailableAt = rec.AvailableAt.UTC()
+	rec.CreatedAt = rec.CreatedAt.UTC()
 	rec.Status = core.Status(status)
 	if len(headersRaw) > 0 {
 		if err := json.Unmarshal(headersRaw, &rec.Headers); err != nil {
@@ -463,11 +489,11 @@ func scanRecord(rows *sql.Rows) (core.Record, error) {
 		}
 	}
 	if lockedUntil.Valid {
-		t := lockedUntil.Time
+		t := lockedUntil.Time.UTC()
 		rec.LockedUntil = &t
 	}
 	if publishedAt.Valid {
-		t := publishedAt.Time
+		t := publishedAt.Time.UTC()
 		rec.PublishedAt = &t
 	}
 	return rec, nil
@@ -482,4 +508,57 @@ func marshalHeaders(h map[string]string) (string, error) {
 		return "", err
 	}
 	return string(b), nil
+}
+
+// RequeueDead moves a dead record back to pending with attempts reset.
+func (o *OutboxStore) RequeueDead(ctx context.Context, id string, availableAt time.Time) error {
+	query := fmt.Sprintf(`
+		UPDATE %s
+		SET status = 'pending',
+		    attempts = 0,
+		    available_at = $1,
+		    locked_by = '',
+		    locked_until = NULL
+		WHERE id = $2 AND status = 'dead'
+	`, o.store.tableName("outbox_messages"))
+
+	res, err := o.store.db.ExecContext(ctx, query, availableAt.UTC().Truncate(time.Microsecond), id)
+	if err != nil {
+		return fmt.Errorf("postgres: requeue dead: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("postgres: requeue dead rows affected: %w", err)
+	}
+	if n == 0 {
+		return core.ErrRecordNotFound
+	}
+	return nil
+}
+
+// PruneDead deletes up to limit dead records created before createdBefore.
+func (o *OutboxStore) PruneDead(ctx context.Context, createdBefore time.Time, limit int) (int64, error) {
+	if limit <= 0 {
+		limit = core.DefaultPruneLimit
+	}
+	table := o.store.tableName("outbox_messages")
+	query := fmt.Sprintf(`
+		WITH doomed AS (
+			SELECT id
+			FROM %s
+			WHERE status = 'dead' AND created_at < $1
+			LIMIT $2
+			FOR UPDATE SKIP LOCKED
+		)
+		DELETE FROM %s AS m
+		USING doomed
+		WHERE m.id = doomed.id
+		  AND m.status = 'dead'
+	`, table, table)
+
+	res, err := o.store.db.ExecContext(ctx, query, createdBefore.UTC().Truncate(time.Microsecond), limit)
+	if err != nil {
+		return 0, fmt.Errorf("postgres: prune dead: %w", err)
+	}
+	return res.RowsAffected()
 }

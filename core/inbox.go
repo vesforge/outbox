@@ -54,6 +54,11 @@ func NewInbox(store InboxStore, opts ...InboxOption) (*Inbox, error) {
 }
 
 // Process records (consumerGroup, messageID) and runs fn only if not previously recorded.
+//
+// WARNING: the dedup record is written before fn runs. If fn can fail and the
+// message must be retried, Process MUST run inside a database transaction (the
+// same one fn uses) so a failing fn rolls the dedup record back; otherwise the
+// retry is skipped as a duplicate and the message is lost.
 // It returns executed=true when fn ran, or executed=false when the message was skipped as a duplicate.
 func (i *Inbox) Process(ctx context.Context, consumerGroup, messageID, topic string, fn func(context.Context) error) (bool, error) {
 	if consumerGroup == "" {

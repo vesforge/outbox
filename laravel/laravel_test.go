@@ -206,8 +206,8 @@ func TestStoresFromContextAndMigrationAcrossDialects(t *testing.T) {
 	if err := migrateFromContext(pgCtx, Config{Schema: "logistics", TablePrefix: "lg"}); err != nil {
 		t.Fatalf("migrateFromContext(postgres): %v", err)
 	}
-	if len(pgState.queries) != 9 {
-		t.Fatalf("expected 9 postgres DDL statements, got %d", len(pgState.queries))
+	if len(pgState.queries) != 16 {
+		t.Fatalf("expected 16 postgres migration statements, got %d", len(pgState.queries))
 	}
 
 	// MySQL & MariaDB

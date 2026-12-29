@@ -5,10 +5,12 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"strings"
@@ -38,11 +40,20 @@ var errBodyTooLarge = errors.New("request body exceeds maximum allowed size")
 // Its zero value uses the application's default database connection and
 // sensible defaults (24h TTL, 30s lock lease, 1 MiB request limit, 4 MiB response limit).
 //
+// SECURITY: on authenticated routes ScopeFunc MUST include the tenant or user
+// identity (for example "user:42 POST /orders"), and this middleware MUST run
+// after authentication middleware. The default scope (method + path) is shared
+// by every caller, so without an identity component two users sending the same
+// Idempotency-Key and payload would receive each other's cached responses.
+//
 // Note: go.laravel.com/web.Response.stream is unexported in v0.7.0, so streamed/file
 // responses are detected conservatively: any response with X-Accel-Buffering: no
 // (Stream, StreamJSON, Events, StreamEvents, StreamDownload, Attachment) or a nil
 // Body on statuses other than 204, 304, and 3xx (File, Download, custom streams)
 // releases the idempotency key rather than caching an incomplete payload.
+// Handlers that intentionally return an empty 200/201/202 should set
+// "Content-Length: 0" so the response is cached instead of being treated as a
+// stream and released.
 // Responses setting cookies (via WithCookie or raw Set-Cookie headers) are also
 // skipped.
 type Idempotency struct {
@@ -110,21 +121,25 @@ func (m Idempotency) Handle(r *web.Request, next web.Next) *web.Response {
 	}
 
 	headerName := cmp.Or(m.HeaderName, defaultHeaderName)
-	rawKey := r.Header.Get(headerName)
-	if rawKey == "" {
+	keyVals := r.Header.Values(headerName)
+	if len(keyVals) == 0 {
 		if m.RequireKey {
 			return plainError(http.StatusBadRequest, "missing "+headerName+" header")
 		}
 		return next(r)
 	}
-	key := strings.TrimSpace(rawKey)
+	if len(keyVals) > 1 {
+		return plainError(http.StatusBadRequest, "multiple "+headerName+" headers")
+	}
+	key := strings.TrimSpace(keyVals[0])
 	if !isValidIdempotencyKey(key) {
 		return plainError(http.StatusBadRequest, "invalid "+headerName+" header")
 	}
 
 	store := m.Store
 	if store == nil {
-		stores, err := StoresFromContext(r, Config{
+		var err error
+		store, err = cachedIdempotencyStore(r, Config{
 			Connection:  m.Connection,
 			Schema:      m.Schema,
 			TablePrefix: m.TablePrefix,
@@ -133,7 +148,6 @@ func (m Idempotency) Handle(r *web.Request, next web.Next) *web.Response {
 			m.reportError(err)
 			return plainError(http.StatusInternalServerError, "failed to resolve idempotency store")
 		}
-		store = stores.Idempotency()
 	}
 
 	maxBytes := m.MaxBodyBytes
@@ -262,14 +276,32 @@ func hasCookies(res *web.Response) bool {
 	if len(res.Cookies()) > 0 {
 		return true
 	}
-	return res.Header != nil && len(res.Header.Values("Set-Cookie")) > 0
+	for k, vals := range res.Header {
+		if http.CanonicalHeaderKey(k) == "Set-Cookie" && len(vals) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func isLikelyStreamedResponse(res *web.Response) bool {
-	if res.Header != nil && strings.EqualFold(res.Header.Get("X-Accel-Buffering"), "no") {
-		return true
+	for k, vals := range res.Header {
+		if http.CanonicalHeaderKey(k) != "X-Accel-Buffering" {
+			continue
+		}
+		for _, v := range vals {
+			if strings.EqualFold(strings.TrimSpace(v), "no") {
+				return true
+			}
+		}
 	}
 	if res.Body != nil {
+		return false
+	}
+	// A nil Body is ambiguous: it is how File/Download/custom streams appear, but
+	// also how an intentionally empty 200/201/202 appears. An explicit
+	// "Content-Length: 0" marks the response as genuinely empty and cacheable.
+	if cl := res.Header.Get("Content-Length"); res.Header != nil && strings.TrimSpace(cl) == "0" {
 		return false
 	}
 	status := cmp.Or(res.Status, http.StatusOK)
@@ -293,13 +325,16 @@ func isValidIdempotencyKey(key string) bool {
 
 func hashRequest(method, path, rawQuery string, body []byte) string {
 	h := sha256.New()
-	_, _ = h.Write([]byte(method))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(path))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(rawQuery))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write(body)
+	var n [8]byte
+	write := func(b []byte) {
+		binary.BigEndian.PutUint64(n[:], uint64(len(b)))
+		_, _ = h.Write(n[:])
+		_, _ = h.Write(b)
+	}
+	write([]byte(method))
+	write([]byte(path))
+	write([]byte(rawQuery))
+	write(body)
 	return hex.EncodeToString(h.Sum(nil))
 }
 
@@ -321,13 +356,20 @@ func isSafeMethod(method string) bool {
 }
 
 func readAndRestoreBody(r *http.Request, maxBytes int64) ([]byte, error) {
-	if r == nil || r.Body == nil {
+	if r == nil || r.Body == nil || r.Body == http.NoBody {
 		return nil, nil
+	}
+	if r.ContentLength > maxBytes {
+		return nil, errBodyTooLarge
 	}
 	orig := r.Body
 	defer func() { _ = orig.Close() }()
 
-	data, err := io.ReadAll(io.LimitReader(orig, maxBytes+1))
+	limit := maxBytes
+	if limit < math.MaxInt64 {
+		limit++
+	}
+	data, err := io.ReadAll(io.LimitReader(orig, limit))
 	if err != nil {
 		return nil, err
 	}
@@ -391,7 +433,7 @@ func filterHeaders(src http.Header) http.Header {
 		if _, skip := excluded[ck]; skip {
 			continue
 		}
-		dst[k] = append([]string(nil), vals...)
+		dst[ck] = append([]string(nil), vals...)
 	}
 	return dst
 }
