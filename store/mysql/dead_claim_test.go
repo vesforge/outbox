@@ -82,19 +82,57 @@ func TestClaimBatchChunksUpdateAndDeadLetterOps(t *testing.T) {
 	}
 
 	var affected int64
-	dl := &mockDBState{execFn: func(string, []driver.NamedValue, bool) (driver.Result, error) {
-		return driver.RowsAffected(affected), nil
-	}}
+	var dlSelectCalls int
+	dl := &mockDBState{
+		execFn: func(query string, _ []driver.NamedValue, inTx bool) (driver.Result, error) {
+			if strings.Contains(query, "DELETE FROM") {
+				if !inTx {
+					t.Fatal("expected PruneDead DELETE inside transaction")
+				}
+				return driver.RowsAffected(affected), nil
+			}
+			return driver.RowsAffected(affected), nil
+		},
+		queryFn: func(query string, args []driver.NamedValue, inTx bool) (driver.Rows, error) {
+			if !inTx || !strings.Contains(query, "FOR UPDATE SKIP LOCKED") {
+				t.Fatalf("expected PruneDead SELECT ... FOR UPDATE SKIP LOCKED in tx, got inTx=%v query=%s", inTx, query)
+			}
+			dlSelectCalls++
+			if dlSelectCalls == 1 {
+				return nil, mockCodeNumberErr{Number: 1213, msg: "Error 1213: Deadlock found"}
+			}
+			if args[1].Value != int64(core.DefaultPruneLimit) {
+				t.Fatalf("expected DefaultPruneLimit %d, got %v", core.DefaultPruneLimit, args[1].Value)
+			}
+			return &mockRows{cols: []string{"id"}, data: [][]driver.Value{{"d-1"}, {"d-2"}}}, nil
+		},
+	}
 	ds, _ := New(newMockSQLDB(t, dl))
 	if err := ds.Outbox().RequeueDead(context.Background(), "m", now); !errors.Is(err, core.ErrRecordNotFound) {
 		t.Fatalf("expected ErrRecordNotFound, got %v", err)
 	}
-	affected = 2
+	affected = 1
 	if err := ds.Outbox().RequeueDead(context.Background(), "m", now); err != nil {
 		t.Fatalf("RequeueDead: %v", err)
 	}
-	n, err := ds.Outbox().PruneDead(context.Background(), now, 10)
+	rq := dl.queries[len(dl.queries)-1].query
+	if !strings.Contains(rq, "status = 'pending'") || !strings.Contains(rq, "attempts = 0") || !strings.Contains(rq, "status = 'dead'") {
+		t.Fatalf("unexpected RequeueDead query: %s", rq)
+	}
+
+	affected = 2
+	n, err := ds.Outbox().PruneDead(context.Background(), now, 0)
 	if err != nil || n != 2 {
 		t.Fatalf("PruneDead = %d, %v", n, err)
+	}
+	if dlSelectCalls != 2 {
+		t.Fatalf("expected deadlock retry in PruneDead (2 selects), got %d", dlSelectCalls)
+	}
+	if len(dl.txOpts) == 0 || dl.txOpts[len(dl.txOpts)-1].Isolation != driver.IsolationLevel(sql.LevelReadCommitted) {
+		t.Fatalf("expected PruneDead READ COMMITTED tx, got %+v", dl.txOpts)
+	}
+	lastDel := dl.queries[len(dl.queries)-1].query
+	if !strings.Contains(lastDel, "DELETE FROM") || !strings.Contains(lastDel, "status = 'dead'") || !strings.Contains(lastDel, "created_at < ?") {
+		t.Fatalf("unexpected PruneDead DELETE query: %s", lastDel)
 	}
 }

@@ -44,6 +44,21 @@ func TestMySQLIntegration(t *testing.T) {
 	if err := store.Migrate(ctx); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
+	// Re-running Migrate sequentially and concurrently must be safe and idempotent.
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate second call: %v", err)
+	}
+	var migWG sync.WaitGroup
+	for range 4 {
+		migWG.Add(1)
+		go func() {
+			defer migWG.Done()
+			if err := store.Migrate(ctx); err != nil {
+				t.Errorf("concurrent Migrate: %v", err)
+			}
+		}()
+	}
+	migWG.Wait()
 
 	reset := func(t *testing.T) {
 		t.Helper()

@@ -526,26 +526,90 @@ func (o *OutboxStore) RequeueDead(ctx context.Context, id string, availableAt ti
 	return nil
 }
 
-// PruneDead deletes up to limit dead records created before createdBefore.
+// PruneDead deletes up to limit dead records created before createdBefore
+// using READ COMMITTED + FOR UPDATE SKIP LOCKED and chunked DELETEs.
 func (o *OutboxStore) PruneDead(ctx context.Context, createdBefore time.Time, limit int) (int64, error) {
 	if limit <= 0 {
 		limit = core.DefaultPruneLimit
 	}
-	query := fmt.Sprintf(`
-		DELETE FROM %s
+	table := o.store.tableName("outbox_messages")
+	cutoff := createdBefore.UTC().Truncate(time.Microsecond)
+	selectQuery := fmt.Sprintf(`
+		SELECT id
+		FROM %s
 		WHERE status = 'dead' AND created_at < ?
 		ORDER BY created_at ASC, id ASC
 		LIMIT ?
-	`, o.store.tableName("outbox_messages"))
+		FOR UPDATE SKIP LOCKED
+	`, table)
 
 	var deleted int64
 	err := retryDeadlock(ctx, func() error {
-		res, err := o.store.db.ExecContext(ctx, query, createdBefore.UTC().Truncate(time.Microsecond), limit)
+		tx, err := o.store.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 		if err != nil {
-			return fmt.Errorf("mysql: prune dead: %w", err)
+			return fmt.Errorf("mysql: begin prune dead tx: %w", err)
 		}
-		deleted, err = res.RowsAffected()
-		return err
+		defer func() { _ = tx.Rollback() }()
+
+		rows, err := tx.QueryContext(ctx, selectQuery, cutoff, limit)
+		if err != nil {
+			return fmt.Errorf("mysql: select dead rows to prune: %w", err)
+		}
+		var ids []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("mysql: scan dead id to prune: %w", err)
+			}
+			ids = append(ids, id)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("mysql: iterate dead ids to prune: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("mysql: close dead prune rows: %w", err)
+		}
+		if len(ids) == 0 {
+			return tx.Commit()
+		}
+
+		var totalDeleted int64
+		for start := 0; start < len(ids); start += mysqlDeleteChunkSize {
+			end := min(start+mysqlDeleteChunkSize, len(ids))
+			chunk := ids[start:end]
+
+			placeholders := make([]string, len(chunk))
+			args := make([]any, 0, len(chunk)+1)
+			for i, id := range chunk {
+				placeholders[i] = "?"
+				args = append(args, id)
+			}
+			args = append(args, cutoff)
+
+			delQuery := fmt.Sprintf(`
+				DELETE FROM %s
+				WHERE id IN (%s)
+				  AND status = 'dead'
+				  AND created_at < ?
+			`, table, strings.Join(placeholders, ", "))
+
+			res, err := tx.ExecContext(ctx, delQuery, args...)
+			if err != nil {
+				return fmt.Errorf("mysql: prune dead: %w", err)
+			}
+			affected, err := res.RowsAffected()
+			if err != nil {
+				return fmt.Errorf("mysql: prune dead rows affected: %w", err)
+			}
+			totalDeleted += affected
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("mysql: commit prune dead tx: %w", err)
+		}
+		deleted = totalDeleted
+		return nil
 	})
 	return deleted, err
 }

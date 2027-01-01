@@ -140,7 +140,20 @@ func TestNewValidationAndTablePrefix(t *testing.T) {
 }
 
 func TestMigrateSplitsStatementsAndAppliesQuotedPrefix(t *testing.T) {
-	state := &mockDBState{}
+	var sawLock, sawUnlock bool
+	state := &mockDBState{
+		queryFn: func(query string, _ []driver.NamedValue, _ bool) (driver.Rows, error) {
+			if strings.Contains(query, "GET_LOCK") {
+				sawLock = true
+				return &mockRows{cols: []string{"l"}, data: [][]driver.Value{{int64(1)}}}, nil
+			}
+			if strings.Contains(query, "RELEASE_LOCK") {
+				sawUnlock = true
+				return &mockRows{cols: []string{"r"}, data: [][]driver.Value{{int64(1)}}}, nil
+			}
+			return &mockRows{}, nil
+		},
+	}
 	db := newMockSQLDB(t, state)
 	store, err := New(db, WithTablePrefix("logi_"))
 	if err != nil {
@@ -150,19 +163,72 @@ func TestMigrateSplitsStatementsAndAppliesQuotedPrefix(t *testing.T) {
 	if err := store.Migrate(context.Background()); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
-	if len(state.queries) != 3 {
-		t.Fatalf("expected 3 separate DDL statements, got %d", len(state.queries))
+	if !sawLock || !sawUnlock {
+		t.Fatalf("expected GET_LOCK (%v) and RELEASE_LOCK (%v)", sawLock, sawUnlock)
 	}
-	if !strings.Contains(state.queries[0].query, "`logi_outbox_messages`") ||
-		!strings.Contains(state.queries[0].query, "`logi_idx_outbox_messages_lease`") {
-		t.Fatalf("expected quoted prefixed outbox table and lease index, got: %s", state.queries[0].query)
+	// GET_LOCK + 3 CREATE TABLE + 1 CREATE INDEX + RELEASE_LOCK = 6 queries.
+	if len(state.queries) != 6 {
+		t.Fatalf("expected 6 queries (lock + 4 DDL + unlock), got %d", len(state.queries))
 	}
-	if !strings.Contains(state.queries[1].query, "`logi_inbox_messages`") {
-		t.Fatalf("expected quoted prefixed inbox table, got: %s", state.queries[1].query)
+	if !strings.Contains(state.queries[1].query, "`logi_outbox_messages`") ||
+		!strings.Contains(state.queries[1].query, "`logi_idx_outbox_messages_lease`") {
+		t.Fatalf("expected quoted prefixed outbox table and lease index, got: %s", state.queries[1].query)
 	}
-	if !strings.Contains(state.queries[2].query, "`logi_idempotency_keys`") ||
-		!strings.Contains(state.queries[2].query, "lock_token") {
-		t.Fatalf("expected quoted prefixed idempotency table with lock_token, got: %s", state.queries[2].query)
+	if !strings.Contains(state.queries[2].query, "`logi_inbox_messages`") {
+		t.Fatalf("expected quoted prefixed inbox table, got: %s", state.queries[2].query)
+	}
+	if !strings.Contains(state.queries[3].query, "`logi_idempotency_keys`") ||
+		!strings.Contains(state.queries[3].query, "lock_token") {
+		t.Fatalf("expected quoted prefixed idempotency table with lock_token, got: %s", state.queries[3].query)
+	}
+	if !strings.Contains(state.queries[4].query, "`logi_idx_outbox_messages_dead_created_at`") ||
+		!strings.Contains(state.queries[4].query, "ON `logi_outbox_messages`") {
+		t.Fatalf("expected quoted prefixed dead-letter index on table, got: %s", state.queries[4].query)
+	}
+}
+
+func TestMigrateLockFailureAndDuplicateIndexTolerance(t *testing.T) {
+	// GET_LOCK returning 0 must fail Migrate without running DDL.
+	failState := &mockDBState{
+		queryFn: func(query string, _ []driver.NamedValue, _ bool) (driver.Rows, error) {
+			if strings.Contains(query, "GET_LOCK") {
+				return &mockRows{cols: []string{"l"}, data: [][]driver.Value{{int64(0)}}}, nil
+			}
+			return &mockRows{}, nil
+		},
+	}
+	failStore, _ := New(newMockSQLDB(t, failState))
+	if err := failStore.Migrate(context.Background()); err == nil || !strings.Contains(err.Error(), "not acquired") {
+		t.Fatalf("expected lock acquisition error, got %v", err)
+	}
+
+	// Duplicate index name (Error 1061) on CREATE INDEX is tolerated even with leading comments.
+	dupIdxState := &mockDBState{
+		queryFn: func(query string, _ []driver.NamedValue, _ bool) (driver.Rows, error) {
+			if strings.Contains(query, "GET_LOCK") || strings.Contains(query, "RELEASE_LOCK") {
+				return &mockRows{cols: []string{"l"}, data: [][]driver.Value{{int64(1)}}}, nil
+			}
+			return &mockRows{}, nil
+		},
+		execFn: func(query string, _ []driver.NamedValue, _ bool) (driver.Result, error) {
+			if strings.Contains(query, "CREATE INDEX") {
+				return nil, mockCodeNumberErr{Number: 1061, msg: "Error 1061: Duplicate key name"}
+			}
+			return driver.RowsAffected(0), nil
+		},
+	}
+	dupStore, _ := New(newMockSQLDB(t, dupIdxState))
+	if err := dupStore.Migrate(context.Background()); err != nil {
+		t.Fatalf("expected Error 1061 on CREATE INDEX tolerated, got %v", err)
+	}
+
+	// Comment-prefixed CREATE INDEX still matches isDuplicateIndexNameError; typed-nil error never panics.
+	if !isDuplicateIndexNameError("-- comment\n/* block */ CREATE INDEX idx ON t (c)", mockCodeNumberErr{Number: 1061}) {
+		t.Fatal("expected comment-prefixed CREATE INDEX with Error 1061 to match")
+	}
+	var nilErr *mockCodeNumberErr
+	if isDuplicateKeyError(nilErr) || isDeadlockError(nilErr) || isDuplicateIndexNameError("CREATE INDEX i ON t (c)", nilErr) {
+		t.Fatal("expected typed-nil errors to return false without panicking")
 	}
 }
 

@@ -430,9 +430,21 @@ func TestMemoryStoreHardening(t *testing.T) {
 		t.Fatalf("MarkFailed empty workerID expected ErrEmptyWorkerID, got %v", err)
 	}
 
-	// MarkPublished on pending (not processing) record is ignored.
+	// MarkPublished on pending (not processing) or missing record is a no-op (SQL parity).
 	if err := store.MarkPublished(ctx, "dup-1", "w-1", now); err != nil {
 		t.Fatalf("MarkPublished on pending: %v", err)
+	}
+	if err := store.MarkPublished(ctx, "nonexistent", "w-1", now); err != nil {
+		t.Fatalf("MarkPublished on missing record expected nil, got %v", err)
+	}
+	if err := store.MarkFailed(ctx, "nonexistent", "w-1", "err", now, false); err != nil {
+		t.Fatalf("MarkFailed on missing record expected nil, got %v", err)
+	}
+	if err := store.MarkPublishedFenced(ctx, "nonexistent", "w-1", now, now); err != nil {
+		t.Fatalf("MarkPublishedFenced on missing record expected nil, got %v", err)
+	}
+	if err := store.MarkFailedFenced(ctx, "nonexistent", "w-1", "err", now, now, true); err != nil {
+		t.Fatalf("MarkFailedFenced on missing record expected nil, got %v", err)
 	}
 	rec, _ = store.Get("dup-1")
 	if rec.Status != StatusPending {
@@ -879,6 +891,12 @@ func TestWithTxAndTxFromContext(t *testing.T) {
 	ctxWithValid := WithTx(ctx, validDB)
 	if tx, ok := TxFromContext(ctxWithValid); !ok || tx != validDB {
 		t.Fatalf("expected valid *sql.DB retained, got (%v, %v)", tx, ok)
+	}
+	if tx, ok := TxFromContext(WithTx(nilCtx, validDB)); !ok || tx != validDB {
+		t.Fatalf("expected WithTx(nil, validDB) to normalize ctx and retain tx, got (%v, %v)", tx, ok)
+	}
+	if tx, ok := TxFromContext(WithTx(nilCtx, nil)); ok || tx != nil {
+		t.Fatalf("expected WithTx(nil, nil) not to panic and return no tx, got (%v, %v)", tx, ok)
 	}
 	if tx, ok := TxFromContext(WithTx(ctxWithValid, typedNilDB)); ok || tx != nil {
 		t.Fatalf("expected typed-nil WithTx to clear outer tx, got (%v, %v)", tx, ok)

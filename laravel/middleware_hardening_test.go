@@ -3,6 +3,7 @@ package outbox
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -67,6 +68,18 @@ func TestEmptyBodyWithContentLengthZeroIsCached(t *testing.T) {
 	if !isLikelyStreamedResponse(&web.Response{Status: http.StatusOK}) {
 		t.Fatal("nil body without Content-Length: 0 must stay uncached")
 	}
+	// Non-canonical lowercase content-length: 0 is recognized; conflicting multi-value is not.
+	if isLikelyStreamedResponse(&web.Response{Status: http.StatusOK, Header: http.Header{"content-length": {" 0 "}}}) {
+		t.Fatal("non-canonical content-length: 0 must be cacheable")
+	}
+	if !isLikelyStreamedResponse(&web.Response{Status: http.StatusOK, Header: http.Header{"Content-Length": {"0", "100"}}}) {
+		t.Fatal("conflicting multi-value Content-Length must not be treated as empty")
+	}
+	// Non-canonical connection header is honored in filterHeaders.
+	filtered := filterHeaders(http.Header{"connection": {"X-Hop"}, "X-Hop": {"drop"}, "X-Keep": {"ok"}})
+	if filtered.Get("X-Hop") != "" || filtered.Get("X-Keep") != "ok" {
+		t.Fatalf("expected non-canonical connection header stripped, got %+v", filtered)
+	}
 }
 
 func TestCachedIdempotencyStoreReusedPerPool(t *testing.T) {
@@ -82,6 +95,25 @@ func TestCachedIdempotencyStoreReusedPerPool(t *testing.T) {
 	}
 	if a != b {
 		t.Fatal("expected the same store instance for repeated lookups on one pool")
+	}
+	other, err := cachedIdempotencyStore(ctx, Config{Schema: "tenant_a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other == a {
+		t.Fatal("expected distinct store instances for different schemas on the same pool")
+	}
+	// Bounded LRU cache caps total entries when many distinct schemas are accessed.
+	for i := range maxIdempotencyStoreCacheEntries + 10 {
+		if _, err := cachedIdempotencyStore(ctx, Config{Schema: fmt.Sprintf("tenant_%d", i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	idempotencyStoreCache.mu.Lock()
+	size := len(idempotencyStoreCache.entries)
+	idempotencyStoreCache.mu.Unlock()
+	if size > maxIdempotencyStoreCacheEntries {
+		t.Fatalf("cache size %d exceeded bound %d", size, maxIdempotencyStoreCacheEntries)
 	}
 	if _, err := cachedIdempotencyStore(context.Background(), Config{}); !errors.Is(err, ErrDatabaseUnavailable) {
 		t.Fatalf("expected ErrDatabaseUnavailable, got %v", err)

@@ -171,6 +171,21 @@ func TestInterfaceCompliance(t *testing.T) {
 }
 
 func TestPackageRegisterValidation(t *testing.T) {
+	if err := (*Package)(nil).Register(nil); err != nil {
+		t.Fatalf("expected nil Package Register(nil) to return nil, got %v", err)
+	}
+	if mw := (*Package)(nil).Middleware(); mw.Connection != "" || mw.Schema != "" || mw.TablePrefix != "" {
+		t.Fatalf("expected zero Middleware from nil Package, got %+v", mw)
+	}
+	if _, err := (*Package)(nil).Publish(context.Background(), core.Message{Topic: "t"}); !errors.Is(err, ErrDatabaseUnavailable) {
+		t.Fatalf("expected ErrDatabaseUnavailable from nil Package Publish, got %v", err)
+	}
+	if _, err := (*Package)(nil).ProcessInbox(context.Background(), "g", "m", "t", nil); !errors.Is(err, ErrDatabaseUnavailable) {
+		t.Fatalf("expected ErrDatabaseUnavailable from nil Package ProcessInbox, got %v", err)
+	}
+	if err := New(Config{}).Register(nil); err != nil {
+		t.Fatalf("expected Register(nil) with valid config to return nil, got %v", err)
+	}
 	if err := New(Config{Schema: "bad;schema"}).Register(nil); !errors.Is(err, core.ErrInvalidIdentifier) {
 		t.Fatalf("expected ErrInvalidIdentifier for schema, got %v", err)
 	}
@@ -206,8 +221,8 @@ func TestStoresFromContextAndMigrationAcrossDialects(t *testing.T) {
 	if err := migrateFromContext(pgCtx, Config{Schema: "logistics", TablePrefix: "lg"}); err != nil {
 		t.Fatalf("migrateFromContext(postgres): %v", err)
 	}
-	if len(pgState.queries) != 16 {
-		t.Fatalf("expected 16 postgres migration statements, got %d", len(pgState.queries))
+	if len(pgState.queries) != 20 {
+		t.Fatalf("expected 20 postgres migration statements, got %d", len(pgState.queries))
 	}
 
 	// MySQL & MariaDB
@@ -218,9 +233,22 @@ func TestStoresFromContextAndMigrationAcrossDialects(t *testing.T) {
 		{"mysqlstub", db.MySQL},
 		{"mariastub", db.MariaDB},
 	} {
-		state := &mockDBState{}
+		state := &mockDBState{
+			queryFn: func(query string, _ []driver.NamedValue, _ bool) (driver.Rows, error) {
+				if strings.Contains(query, "GET_LOCK") || strings.Contains(query, "RELEASE_LOCK") {
+					return &mockRows{cols: []string{"l"}, data: [][]driver.Value{{int64(1)}}}, nil
+				}
+				return &mockRows{}, nil
+			},
+		}
 		conn := openStubDB(t, tc.scheme, tc.dialect, state)
 		ctx := conn.Context(context.Background())
+		if _, err := StoresFromContext(ctx, Config{Schema: "custom"}); !errors.Is(err, ErrSchemaUnsupported) {
+			t.Fatalf("StoresFromContext(%s) with Schema expected ErrSchemaUnsupported, got %v", tc.scheme, err)
+		}
+		if err := migrateFromContext(ctx, Config{Schema: "custom"}); !errors.Is(err, ErrSchemaUnsupported) {
+			t.Fatalf("migrateFromContext(%s) with Schema expected ErrSchemaUnsupported, got %v", tc.scheme, err)
+		}
 		stores, err := StoresFromContext(ctx, Config{TablePrefix: "lg"})
 		if err != nil {
 			t.Fatalf("StoresFromContext(%s): %v", tc.scheme, err)
@@ -231,8 +259,8 @@ func TestStoresFromContextAndMigrationAcrossDialects(t *testing.T) {
 		if err := migrateFromContext(ctx, Config{TablePrefix: "lg"}); err != nil {
 			t.Fatalf("migrateFromContext(%s): %v", tc.scheme, err)
 		}
-		if len(state.queries) != 3 {
-			t.Fatalf("expected 3 DDL statements for %s, got %d", tc.scheme, len(state.queries))
+		if len(state.queries) != 6 {
+			t.Fatalf("expected 6 queries (lock + 4 DDL + unlock) for %s, got %d", tc.scheme, len(state.queries))
 		}
 	}
 
@@ -403,6 +431,7 @@ func TestRelayAndPruneCommands(t *testing.T) {
 	rc.cfg.BatchSize = 10
 	rc.cfg.PollInterval = 10 * time.Millisecond
 	rc.cfg.LeaseDuration = 5 * time.Second
+	rc.cfg.PublishTimeout = 2 * time.Second
 	rc.cfg.BaseBackoff = time.Second
 	rc.cfg.MaxBackoff = 10 * time.Second
 	runCtx, cancel := context.WithCancel(pgCtx)

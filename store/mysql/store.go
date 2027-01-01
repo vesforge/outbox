@@ -11,6 +11,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io/fs"
 	"reflect"
 	"strings"
@@ -95,12 +96,38 @@ func (s *Store) Idempotency() *IdempotencyStore {
 	return &IdempotencyStore{store: s}
 }
 
-// Migrate executes the embedded MySQL schema migrations statement-by-statement.
-func (s *Store) Migrate(ctx context.Context) error {
+// Migrate executes the embedded MySQL schema migrations statement-by-statement
+// under a connection-pinned GET_LOCK advisory lock.
+func (s *Store) Migrate(ctx context.Context) (retErr error) {
 	entries, err := fs.ReadDir(migrations.MySQLFS, "mysql")
 	if err != nil {
 		return fmt.Errorf("mysql: read embedded migrations: %w", err)
 	}
+
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("mysql: acquire migration connection: %w", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	const migrationLockTimeoutSec = 30
+	lockName := s.migrationLockName()
+	var acquired sql.NullInt64
+	if err := conn.QueryRowContext(ctx, "SELECT GET_LOCK(?, ?)", lockName, migrationLockTimeoutSec).Scan(&acquired); err != nil {
+		return fmt.Errorf("mysql: acquire migration lock: %w", err)
+	}
+	if !acquired.Valid || acquired.Int64 != 1 {
+		return fmt.Errorf("mysql: migration lock %q not acquired", lockName)
+	}
+	defer func() {
+		unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		var released sql.NullInt64
+		if err := conn.QueryRowContext(unlockCtx, "SELECT RELEASE_LOCK(?)", lockName).Scan(&released); err != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("mysql: release migration lock: %w", err))
+		}
+	}()
+
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") {
 			continue
@@ -111,12 +138,18 @@ func (s *Store) Migrate(ctx context.Context) error {
 		}
 		sqlText := s.rewriteSQL(string(raw))
 		for _, stmt := range splitSQLStatements(sqlText) {
-			if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+			if _, err := conn.ExecContext(ctx, stmt); err != nil && !isDuplicateIndexNameError(stmt, err) {
 				return fmt.Errorf("mysql: apply migration %s: %w", entry.Name(), err)
 			}
 		}
 	}
 	return nil
+}
+
+func (s *Store) migrationLockName() string {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte("vesforge/outbox:" + s.normalizedPrefix()))
+	return fmt.Sprintf("vesforge_outbox_%016x", h.Sum64())
 }
 
 func (s *Store) txOrDB(ctx context.Context) core.DBTX {
@@ -152,12 +185,16 @@ func quoteIdent(ident string) string {
 
 func (s *Store) rewriteSQL(sqlText string) string {
 	replacer := strings.NewReplacer(
+		"ON outbox_messages ", "ON "+s.tableName("outbox_messages")+" ",
+		"ON inbox_messages ", "ON "+s.tableName("inbox_messages")+" ",
+		"ON idempotency_keys ", "ON "+s.tableName("idempotency_keys")+" ",
 		"EXISTS outbox_messages ", "EXISTS "+s.tableName("outbox_messages")+" ",
 		"EXISTS inbox_messages ", "EXISTS "+s.tableName("inbox_messages")+" ",
 		"EXISTS idempotency_keys ", "EXISTS "+s.tableName("idempotency_keys")+" ",
 		"idx_outbox_messages_poll", s.indexName("idx_outbox_messages_poll"),
 		"idx_outbox_messages_lease", s.indexName("idx_outbox_messages_lease"),
 		"idx_outbox_messages_published_at", s.indexName("idx_outbox_messages_published_at"),
+		"idx_outbox_messages_dead_created_at", s.indexName("idx_outbox_messages_dead_created_at"),
 		"idx_inbox_messages_expires_at", s.indexName("idx_inbox_messages_expires_at"),
 		"idx_idempotency_keys_expires_at", s.indexName("idx_idempotency_keys_expires_at"),
 	)
@@ -213,8 +250,16 @@ func extractMySQLErrorNumber(err error) (uint16, bool) {
 	return 0, false
 }
 
-func isDuplicateKeyError(err error) bool {
+func isNilErrorPointer(err error) bool {
 	if err == nil {
+		return true
+	}
+	rv := reflect.ValueOf(err)
+	return rv.Kind() == reflect.Pointer && rv.IsNil()
+}
+
+func isDuplicateKeyError(err error) bool {
+	if isNilErrorPointer(err) {
 		return false
 	}
 	if matched, decided := hasMySQLErrorNumber(err, 1062); decided {
@@ -226,7 +271,7 @@ func isDuplicateKeyError(err error) bool {
 }
 
 func isDeadlockError(err error) bool {
-	if err == nil {
+	if isNilErrorPointer(err) {
 		return false
 	}
 	if matched, decided := hasMySQLErrorNumber(err, 1213); decided {
@@ -236,6 +281,61 @@ func isDeadlockError(err error) bool {
 	return strings.Contains(msg, "Error 1213") ||
 		strings.Contains(msg, "SQLSTATE 40001") ||
 		strings.Contains(msg, "Deadlock")
+}
+
+func isDuplicateIndexNameError(stmt string, err error) bool {
+	if isNilErrorPointer(err) {
+		return false
+	}
+	trimmed := strings.ToUpper(stripLeadingSQLComments(stmt))
+	if !strings.HasPrefix(trimmed, "CREATE INDEX") && !strings.HasPrefix(trimmed, "CREATE UNIQUE INDEX") {
+		return false
+	}
+	if matched, decided := hasMySQLErrorNumber(err, 1061); decided {
+		return matched
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "Error 1061") ||
+		strings.Contains(msg, "Duplicate key name")
+}
+
+func stripLeadingSQLComments(s string) string {
+	n := len(s)
+	i := 0
+	for i < n {
+		ch := s[i]
+		if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+			i++
+			continue
+		}
+		if ch == '-' && i+1 < n && s[i+1] == '-' && (i+2 >= n || s[i+2] == ' ' || s[i+2] == '\t' || s[i+2] == '\n' || s[i+2] == '\r') {
+			i += 2
+			for i < n && s[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if ch == '#' {
+			i++
+			for i < n && s[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if ch == '/' && i+1 < n && s[i+1] == '*' {
+			i += 2
+			for i < n {
+				if s[i] == '*' && i+1 < n && s[i+1] == '/' {
+					i += 2
+					break
+				}
+				i++
+			}
+			continue
+		}
+		break
+	}
+	return s[i:]
 }
 
 const maxDeadlockRetries = 4

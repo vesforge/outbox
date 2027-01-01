@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"context"
+	"errors"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -102,15 +103,78 @@ func TestRelayerPublishTimeoutAndPanicStack(t *testing.T) {
 	if _, err := r.PollOnce(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if remaining <= 0 || remaining > time.Minute {
-		t.Fatalf("publish deadline remaining = %v", remaining)
+	if remaining < 55*time.Second || remaining > time.Minute {
+		t.Fatalf("publish deadline remaining = %v, want ~(55s, 60s]", remaining)
 	}
 
-	err := func() error {
+	// Lease remaining smaller than publishTimeout bounds the publish context by the lease.
+	if _, err := ob.Publish(context.Background(), Message{Topic: "t", Payload: []byte("y")}); err != nil {
+		t.Fatal(err)
+	}
+	rLease, _ := NewRelayer(store, publisherFunc(func(ctx context.Context, _ Record) error {
+		dl, ok := ctx.Deadline()
+		if !ok {
+			t.Error("no deadline from lease")
+			return nil
+		}
+		remaining = time.Until(dl)
+		return nil
+	}), WithRelayerClock(clock), WithLeaseDuration(5*time.Second), WithPublishTimeout(time.Hour))
+	if _, err := rLease.PollOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if remaining < 2*time.Second || remaining > 5*time.Second {
+		t.Fatalf("lease-bounded deadline remaining = %v, want ~(2s, 5s]", remaining)
+	}
+
+	// An actual publish timeout marks the record failed instead of leaving it leased.
+	toID, err := ob.Publish(context.Background(), Message{Topic: "t", Payload: []byte("z"), MaxAttempts: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rTimeout, _ := NewRelayer(store, publisherFunc(func(ctx context.Context, _ Record) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}), WithRelayerClock(clock), WithLeaseDuration(time.Minute), WithPublishTimeout(15*time.Millisecond))
+	if _, err := rTimeout.PollOnce(context.Background()); err != nil {
+		t.Fatalf("PollOnce on publish timeout: %v", err)
+	}
+	if rec, _ := store.Get(toID); rec.Status != StatusPending || !strings.Contains(rec.LastError, context.DeadlineExceeded.Error()) {
+		t.Fatalf("expected failed retryable record after publish timeout, got %+v", rec)
+	}
+
+	// Expired lease in safePublish must not invoke Publisher.Publish.
+	past := clock.Now().Add(-time.Second)
+	var called bool
+	rExp, _ := NewRelayer(store, publisherFunc(func(context.Context, Record) error {
+		called = true
+		return nil
+	}), WithRelayerClock(clock), WithPublishTimeout(time.Minute))
+	if err := rExp.safePublish(context.Background(), Record{ID: "exp", LockedUntil: &past}); !errors.Is(err, errLeaseExpired) {
+		t.Fatalf("expected errLeaseExpired, got %v", err)
+	}
+	if called {
+		t.Fatal("publisher must not be invoked when lease has already expired")
+	}
+
+	err = func() error {
 		rr, _ := NewRelayer(store, publisherFunc(func(context.Context, Record) error { panic("boom") }))
 		return rr.safePublish(context.Background(), Record{})
 	}()
 	if err == nil || !strings.Contains(err.Error(), "boom") || !strings.Contains(err.Error(), "goroutine") {
 		t.Fatalf("panic error missing stack: %v", err)
+	}
+}
+
+func TestFilterHeadersNonCanonicalConnection(t *testing.T) {
+	t.Parallel()
+	src := http.Header{
+		"connection":  {"X-Hop-Lower"},
+		"X-Hop-Lower": {"secret"},
+		"X-Keep":      {"ok"},
+	}
+	got := filterHeaders(src)
+	if got.Get("X-Hop-Lower") != "" || got.Get("X-Keep") != "ok" {
+		t.Fatalf("expected non-canonical connection header honored, got %+v", got)
 	}
 }

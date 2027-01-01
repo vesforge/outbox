@@ -174,10 +174,7 @@ func (s *MemoryStore) MarkPublished(_ context.Context, id, workerID string, publ
 	defer s.mu.Unlock()
 
 	rec, ok := s.outbox[id]
-	if !ok {
-		return ErrRecordNotFound
-	}
-	if rec.Status != StatusProcessing || rec.LockedBy != workerID {
+	if !ok || rec.Status != StatusProcessing || rec.LockedBy != workerID {
 		return nil
 	}
 	rec.Status = StatusPublished
@@ -199,10 +196,7 @@ func (s *MemoryStore) MarkFailed(_ context.Context, id, workerID, errMsg string,
 	defer s.mu.Unlock()
 
 	rec, ok := s.outbox[id]
-	if !ok {
-		return ErrRecordNotFound
-	}
-	if rec.Status != StatusProcessing || rec.LockedBy != workerID {
+	if !ok || rec.Status != StatusProcessing || rec.LockedBy != workerID {
 		return nil
 	}
 	rec.LockedBy = ""
@@ -255,7 +249,7 @@ func (s *MemoryStore) MarkPublishedFenced(_ context.Context, id, workerID string
 
 	rec, ok := s.outbox[id]
 	if !ok {
-		return ErrRecordNotFound
+		return nil
 	}
 	want := expectedLockedUntil.UTC().Truncate(time.Microsecond)
 	if rec.Status != StatusProcessing || rec.LockedBy != workerID || rec.LockedUntil == nil || !rec.LockedUntil.UTC().Truncate(time.Microsecond).Equal(want) {
@@ -281,7 +275,7 @@ func (s *MemoryStore) MarkFailedFenced(_ context.Context, id, workerID, errMsg s
 
 	rec, ok := s.outbox[id]
 	if !ok {
-		return ErrRecordNotFound
+		return nil
 	}
 	want := expectedLockedUntil.UTC().Truncate(time.Microsecond)
 	if rec.Status != StatusProcessing || rec.LockedBy != workerID || rec.LockedUntil == nil || !rec.LockedUntil.UTC().Truncate(time.Microsecond).Equal(want) {

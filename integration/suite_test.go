@@ -410,4 +410,153 @@ func runStoreSuite(
 			t.Fatalf("expected 200 after retry with 2 calls, got code=%d calls=%d", w2.Code, flakyCalls.Load())
 		}
 	})
+
+	t.Run("DeadLetterRequeueAndPrune", func(t *testing.T) {
+		reset(t)
+		dl, ok := outboxStore.(core.OutboxDeadLetterStore)
+		if !ok {
+			t.Fatal("expected outboxStore to implement OutboxDeadLetterStore")
+		}
+		base := time.Now().UTC().Add(-2 * time.Hour).Truncate(time.Microsecond)
+		ob, err := core.NewOutbox(outboxStore, core.WithOutboxClock(fixedClock{now: base}))
+		if err != nil {
+			t.Fatalf("NewOutbox: %v", err)
+		}
+		idRequeue, err := ob.Publish(ctx, core.Message{Topic: "dlq.requeue", Payload: []byte(`{"op":"requeue"}`), MaxAttempts: 1})
+		if err != nil {
+			t.Fatalf("Publish requeue: %v", err)
+		}
+		idPrune, err := ob.Publish(ctx, core.Message{Topic: "dlq.prune", Payload: []byte(`{"op":"prune"}`), MaxAttempts: 1})
+		if err != nil {
+			t.Fatalf("Publish prune: %v", err)
+		}
+
+		// RequeueDead on pending record must return ErrRecordNotFound.
+		if err := dl.RequeueDead(ctx, idRequeue, base); !errors.Is(err, core.ErrRecordNotFound) {
+			t.Fatalf("expected ErrRecordNotFound for pending record, got %v", err)
+		}
+
+		// Drive both records to dead.
+		failRelayer, err := core.NewRelayer(
+			outboxStore,
+			publisherFunc(func(context.Context, core.Record) error { return errors.New("boom") }),
+			core.WithRelayerClock(fixedClock{now: base}),
+		)
+		if err != nil {
+			t.Fatalf("NewRelayer: %v", err)
+		}
+		if n, err := failRelayer.PollOnce(ctx); err != nil || n != 2 {
+			t.Fatalf("PollOnce fail expected n=2, got n=%d err=%v", n, err)
+		}
+
+		// Requeue idRequeue and verify it publishes cleanly with attempts reset.
+		if err := dl.RequeueDead(ctx, idRequeue, base.Add(time.Minute)); err != nil {
+			t.Fatalf("RequeueDead: %v", err)
+		}
+		var published []core.Record
+		okRelayer, err := core.NewRelayer(
+			outboxStore,
+			publisherFunc(func(_ context.Context, rec core.Record) error {
+				published = append(published, rec)
+				return nil
+			}),
+			core.WithRelayerClock(fixedClock{now: base.Add(2 * time.Minute)}),
+		)
+		if err != nil {
+			t.Fatalf("NewRelayer ok: %v", err)
+		}
+		if n, err := okRelayer.PollOnce(ctx); err != nil || n != 1 || len(published) != 1 || published[0].ID != idRequeue || published[0].Attempts != 1 {
+			t.Fatalf("expected requeued %s published with attempts=1, got n=%d published=%+v err=%v", idRequeue, n, published, err)
+		}
+
+		// PruneDead deletes only the remaining dead record (idPrune).
+		deleted, err := dl.PruneDead(ctx, base.Add(time.Hour), 0)
+		if err != nil || deleted != 1 {
+			t.Fatalf("PruneDead expected 1, got %d err=%v", deleted, err)
+		}
+		if err := dl.RequeueDead(ctx, idPrune, base); !errors.Is(err, core.ErrRecordNotFound) {
+			t.Fatalf("expected pruned dead record not found, got %v", err)
+		}
+	})
+
+	t.Run("FencedMarksReleaseAndExpiredLeaseReclaim", func(t *testing.T) {
+		reset(t)
+		fenced, ok := outboxStore.(core.OutboxFencedStore)
+		if !ok {
+			t.Fatal("expected outboxStore to implement OutboxFencedStore")
+		}
+		releaser, ok := outboxStore.(core.OutboxReleaseStore)
+		if !ok {
+			t.Fatal("expected outboxStore to implement OutboxReleaseStore")
+		}
+
+		base := time.Now().UTC().Add(-time.Hour).Truncate(time.Microsecond)
+		ob, err := core.NewOutbox(outboxStore, core.WithOutboxClock(fixedClock{now: base}))
+		if err != nil {
+			t.Fatalf("NewOutbox: %v", err)
+		}
+		if _, err := ob.Publish(ctx, core.Message{ID: "dup-it-1", Topic: "fence.event", Payload: []byte(`{}`)}); err != nil {
+			t.Fatalf("Publish 1: %v", err)
+		}
+		if _, err := ob.Publish(ctx, core.Message{ID: "dup-it-1", Topic: "fence.event", Payload: []byte(`{}`)}); !errors.Is(err, core.ErrDuplicateMessageID) {
+			t.Fatalf("expected ErrDuplicateMessageID, got %v", err)
+		}
+
+		// Claim, let lease expire, reclaim with same workerID -> stale fenced mark/release must be ignored.
+		b1, err := outboxStore.ClaimBatch(ctx, "same-worker", 10, 10*time.Second, base)
+		if err != nil || len(b1) != 1 || b1[0].LockedUntil == nil {
+			t.Fatalf("ClaimBatch 1: len=%d err=%v", len(b1), err)
+		}
+		staleLease := *b1[0].LockedUntil
+
+		b2, err := outboxStore.ClaimBatch(ctx, "same-worker", 10, 10*time.Second, base.Add(20*time.Second))
+		if err != nil || len(b2) != 1 || b2[0].LockedUntil == nil || b2[0].Attempts != 2 {
+			t.Fatalf("ClaimBatch 2 reclaim: recs=%+v err=%v", b2, err)
+		}
+		currentLease := *b2[0].LockedUntil
+
+		if err := fenced.MarkPublishedFenced(ctx, "dup-it-1", "same-worker", staleLease, base.Add(21*time.Second)); err != nil {
+			t.Fatalf("MarkPublishedFenced stale: %v", err)
+		}
+		if err := fenced.MarkFailedFenced(ctx, "dup-it-1", "same-worker", "stale", staleLease, base.Add(time.Minute), true); err != nil {
+			t.Fatalf("MarkFailedFenced stale: %v", err)
+		}
+		if err := releaser.ReleasePending(ctx, "dup-it-1", "same-worker", staleLease); err != nil {
+			t.Fatalf("ReleasePending stale: %v", err)
+		}
+
+		// Matching ReleasePending returns record to pending with decremented attempts and preserved available_at.
+		if err := releaser.ReleasePending(ctx, "dup-it-1", "same-worker", currentLease); err != nil {
+			t.Fatalf("ReleasePending current: %v", err)
+		}
+		b3, err := outboxStore.ClaimBatch(ctx, "same-worker", 10, 10*time.Second, base.Add(25*time.Second))
+		if err != nil || len(b3) != 1 || b3[0].Attempts != 2 || !b3[0].AvailableAt.Equal(base) {
+			t.Fatalf("expected released record reclaimed with attempts=2 available_at=%v, got %+v err=%v", base, b3, err)
+		}
+		if err := fenced.MarkPublishedFenced(ctx, "dup-it-1", "same-worker", *b3[0].LockedUntil, base.Add(26*time.Second)); err != nil {
+			t.Fatalf("MarkPublishedFenced current: %v", err)
+		}
+		b4, err := outboxStore.ClaimBatch(ctx, "same-worker", 10, 10*time.Second, base.Add(time.Hour))
+		if err != nil || len(b4) != 0 {
+			t.Fatalf("expected published record not reclaimable, got %+v err=%v", b4, err)
+		}
+	})
+
+	t.Run("PruneInboxAndIdempotency", func(t *testing.T) {
+		reset(t)
+		base := time.Now().UTC().Add(-2 * time.Hour).Truncate(time.Microsecond)
+		if ok, err := inboxStore.RecordIfAbsent(ctx, "grp-prune", "m-old", "t", base, base.Add(time.Minute)); err != nil || !ok {
+			t.Fatalf("RecordIfAbsent: ok=%v err=%v", ok, err)
+		}
+		if n, err := inboxStore.PruneInbox(ctx, base.Add(time.Hour), 0); err != nil || n != 1 {
+			t.Fatalf("PruneInbox expected 1, got %d err=%v", n, err)
+		}
+
+		if res, err := idemStore.Acquire(ctx, "POST /prune", "k-old", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", base, base.Add(time.Minute), base.Add(2*time.Minute)); err != nil || !res.Acquired {
+			t.Fatalf("Acquire: res=%+v err=%v", res, err)
+		}
+		if n, err := idemStore.PruneIdempotency(ctx, base.Add(time.Hour), 0); err != nil || n != 1 {
+			t.Fatalf("PruneIdempotency expected 1, got %d err=%v", n, err)
+		}
+	})
 }

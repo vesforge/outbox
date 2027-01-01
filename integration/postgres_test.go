@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"os"
+	"sync"
 	"testing"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
@@ -34,6 +35,29 @@ func TestPostgresIntegration(t *testing.T) {
 	}
 	if err := store.Migrate(ctx); err != nil {
 		t.Fatalf("Migrate: %v", err)
+	}
+	// Re-running Migrate sequentially and concurrently must be safe and idempotent.
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate second call: %v", err)
+	}
+	var migWG sync.WaitGroup
+	for range 4 {
+		migWG.Add(1)
+		go func() {
+			defer migWG.Done()
+			if err := store.Migrate(ctx); err != nil {
+				t.Errorf("concurrent Migrate: %v", err)
+			}
+		}()
+	}
+	migWG.Wait()
+
+	var ledgerCount int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM outbox_it.it_outbox_schema_migrations`).Scan(&ledgerCount); err != nil {
+		t.Fatalf("query outbox_schema_migrations: %v", err)
+	}
+	if ledgerCount != 3 {
+		t.Fatalf("expected 3 recorded migrations in outbox_schema_migrations, got %d", ledgerCount)
 	}
 
 	reset := func(t *testing.T) {

@@ -301,7 +301,7 @@ func isLikelyStreamedResponse(res *web.Response) bool {
 	// A nil Body is ambiguous: it is how File/Download/custom streams appear, but
 	// also how an intentionally empty 200/201/202 appears. An explicit
 	// "Content-Length: 0" marks the response as genuinely empty and cacheable.
-	if cl := res.Header.Get("Content-Length"); res.Header != nil && strings.TrimSpace(cl) == "0" {
+	if hasZeroContentLength(res.Header) {
 		return false
 	}
 	status := cmp.Or(res.Status, http.StatusOK)
@@ -309,6 +309,22 @@ func isLikelyStreamedResponse(res *web.Response) bool {
 		return false
 	}
 	return true
+}
+
+func hasZeroContentLength(h http.Header) bool {
+	found := false
+	for k, vals := range h {
+		if http.CanonicalHeaderKey(k) != "Content-Length" {
+			continue
+		}
+		for _, v := range vals {
+			if strings.TrimSpace(v) != "0" {
+				return false
+			}
+			found = true
+		}
+	}
+	return found
 }
 
 func isValidIdempotencyKey(key string) bool {
@@ -417,10 +433,15 @@ func filterHeaders(src http.Header) http.Header {
 		return http.Header{}
 	}
 	excluded := make(map[string]struct{})
-	for _, connVal := range src.Values("Connection") {
-		for _, tok := range strings.Split(connVal, ",") {
-			if name := http.CanonicalHeaderKey(strings.TrimSpace(tok)); name != "" {
-				excluded[name] = struct{}{}
+	for k, vals := range src {
+		if http.CanonicalHeaderKey(k) != "Connection" {
+			continue
+		}
+		for _, connVal := range vals {
+			for _, tok := range strings.Split(connVal, ",") {
+				if name := http.CanonicalHeaderKey(strings.TrimSpace(tok)); name != "" {
+					excluded[name] = struct{}{}
+				}
 			}
 		}
 	}

@@ -160,27 +160,41 @@ func TestMigrateRewritesAndSplitsStatements(t *testing.T) {
 	if err := store.Migrate(context.Background()); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
-	// schema + ledger table + 0001 (check + 3 tables + 5 indexes + record)
-	// + 0002 (check + drop + create index + record) = 16 statements.
-	if len(state.queries) != 16 {
-		t.Fatalf("expected 16 statements, got %d", len(state.queries))
+	// lock + schema + ledger table + 0001 (check + 3 tables + 5 indexes + record)
+	// + 0002 (check + drop + create index + record) + 0003 (check + create index + record) = 20 statements.
+	if len(state.queries) != 20 {
+		t.Fatalf("expected 20 statements, got %d", len(state.queries))
 	}
-	if !strings.Contains(state.queries[0].query, `CREATE SCHEMA IF NOT EXISTS "logistics"`) {
-		t.Fatalf("unexpected schema query: %s", state.queries[0].query)
+	if state.commits != 1 {
+		t.Fatalf("expected 1 migration commit, got %d", state.commits)
+	}
+	for i, q := range state.queries {
+		if !q.inTx {
+			t.Fatalf("expected migration query %d inside transaction: %s", i, q.query)
+		}
+	}
+	if !strings.Contains(state.queries[0].query, "pg_advisory_xact_lock($1)") {
+		t.Fatalf("expected advisory xact lock first, got: %s", state.queries[0].query)
+	}
+	if !strings.Contains(state.queries[1].query, `CREATE SCHEMA IF NOT EXISTS "logistics"`) {
+		t.Fatalf("unexpected schema query: %s", state.queries[1].query)
 	}
 	joined := ""
-	for _, q := range state.queries[1:] {
+	for _, q := range state.queries[2:] {
 		joined += q.query + "\n"
 	}
-	if !strings.Contains(joined, `"logistics"."shp_outbox_messages"`) ||
+	if !strings.Contains(joined, `"logistics"."shp_outbox_schema_migrations"`) ||
+		!strings.Contains(joined, `"logistics"."shp_outbox_messages"`) ||
 		!strings.Contains(joined, `"shp_idx_outbox_messages_poll"`) ||
 		!strings.Contains(joined, `"shp_idx_outbox_messages_lease"`) ||
+		!strings.Contains(joined, `"shp_idx_outbox_messages_dead_created_at"`) ||
 		!strings.Contains(joined, "lock_token") {
-		t.Fatalf("expected quoted rewritten table/index names and lock_token, got:\n%s", joined)
+		t.Fatalf("expected quoted rewritten table/index names and outbox_schema_migrations, got:\n%s", joined)
 	}
 	if !strings.Contains(joined, `DROP INDEX IF EXISTS "logistics"."shp_idx_outbox_messages_poll"`) ||
-		!strings.Contains(joined, "WHERE status = 'pending'") {
-		t.Fatalf("expected qualified DROP INDEX and narrowed poll index, got:\n%s", joined)
+		!strings.Contains(joined, "WHERE status = 'pending'") ||
+		!strings.Contains(joined, "WHERE status = 'dead'") {
+		t.Fatalf("expected qualified DROP INDEX, narrowed poll index, and dead index, got:\n%s", joined)
 	}
 	if strings.Contains(strings.ReplaceAll(joined, `DROP INDEX IF EXISTS "logistics"."shp_idx_`, ""), `"logistics"."shp_idx_`) {
 		t.Fatalf("index name must not include schema prefix in postgres:\n%s", joined)
@@ -242,14 +256,11 @@ func TestOutboxInsertClaimSplitSortAndGuards(t *testing.T) {
 			if !strings.Contains(query, "status = 'processing' AND locked_until <= $1") {
 				t.Fatalf("second claim query must reclaim expired leases: %s", query)
 			}
-			if !strings.Contains(query, "AND id NOT IN ($5)") {
-				t.Fatalf("second claim query must exclude already-claimed pending IDs: %s", query)
+			if strings.Contains(query, "NOT IN") {
+				t.Fatalf("second claim query must omit NOT IN when leaseDuration > 0: %s", query)
 			}
 			if args[1].Value != int64(9) {
 				t.Fatalf("expected remaining limit 9, got %v", args[1].Value)
-			}
-			if args[4].Value != "msg-2" {
-				t.Fatalf("expected excluded ID msg-2, got %v", args[4].Value)
 			}
 			return &mockRows{
 				cols: cols,
@@ -400,8 +411,8 @@ func TestOutboxClaimBatchRollsBackOnLeaseQueryErrorAndZeroLease(t *testing.T) {
 						},
 					}, nil
 				}
-				if strings.Contains(query, "AND id NOT IN ($5, $6)") &&
-					args[4].Value == "p-1" && args[5].Value == "p-2" {
+				if strings.Contains(query, "AND id NOT IN (SELECT jsonb_array_elements_text($5::jsonb))") &&
+					args[4].Value == `["p-1","p-2"]` {
 					sawExclude = true
 				}
 				return &mockRows{cols: cols}, nil

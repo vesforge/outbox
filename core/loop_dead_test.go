@@ -13,6 +13,7 @@ type loopStore struct {
 	OutboxStore
 	claims    atomic.Int32
 	failMarks bool
+	markErr   error
 }
 
 func (s *loopStore) ClaimBatch(ctx context.Context, w string, limit int, lease time.Duration, now time.Time) ([]Record, error) {
@@ -21,6 +22,9 @@ func (s *loopStore) ClaimBatch(ctx context.Context, w string, limit int, lease t
 }
 
 func (s *loopStore) MarkPublished(ctx context.Context, id, w string, at time.Time) error {
+	if s.markErr != nil {
+		return s.markErr
+	}
 	if s.failMarks {
 		return errors.New("mark failed")
 	}
@@ -28,6 +32,9 @@ func (s *loopStore) MarkPublished(ctx context.Context, id, w string, at time.Tim
 }
 
 func (s *loopStore) MarkFailed(ctx context.Context, id, w, msg string, next time.Time, dead bool) error {
+	if s.markErr != nil {
+		return s.markErr
+	}
 	if s.failMarks {
 		return errors.New("mark failed")
 	}
@@ -106,6 +113,45 @@ func TestRelayerRunReportsNonContextErrorWhenContextDone(t *testing.T) {
 	if len(reported) != 1 || reported[0].Error() != "mark failed" {
 		t.Fatalf("expected the non-context mark error to be reported, got %v", reported)
 	}
+}
+
+func TestRelayerRunReportsMarkDeadlineExceeded(t *testing.T) {
+	t.Run("live relayer reports mark DeadlineExceeded", func(t *testing.T) {
+		store := &loopStore{OutboxStore: NewMemoryStore(), markErr: context.DeadlineExceeded}
+		seed(t, store, 1)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var reported []error
+		r, _ := NewRelayer(store, publisherFunc(func(context.Context, Record) error { return nil }),
+			WithPollInterval(time.Hour),
+			WithErrorHandler(func(err error) {
+				reported = append(reported, err)
+				cancel()
+			}))
+		if err := r.Run(ctx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if len(reported) != 1 || !errors.Is(reported[0], context.DeadlineExceeded) {
+			t.Fatalf("expected mark DeadlineExceeded to be reported, got %v", reported)
+		}
+	})
+
+	t.Run("canceled shutdown still reports mark DeadlineExceeded", func(t *testing.T) {
+		store := &loopStore{OutboxStore: NewMemoryStore(), markErr: context.DeadlineExceeded}
+		seed(t, store, 1)
+		ctx, cancel := context.WithCancel(context.Background())
+		var reported []error
+		r, _ := NewRelayer(store, publisherFunc(func(context.Context, Record) error {
+			cancel()
+			return nil
+		}), WithErrorHandler(func(err error) { reported = append(reported, err) }))
+		if err := r.Run(ctx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if len(reported) != 1 || !errors.Is(reported[0], context.DeadlineExceeded) {
+			t.Fatalf("expected mark DeadlineExceeded during shutdown to be reported, got %v", reported)
+		}
+	})
 }
 
 func TestMemoryStoreDeadLetterRequeueAndPrune(t *testing.T) {

@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io/fs"
 	"strings"
 
@@ -98,24 +99,33 @@ func (s *Store) Idempotency() *IdempotencyStore {
 	return &IdempotencyStore{store: s}
 }
 
-// Migrate executes the embedded PostgreSQL schema migrations statement-by-statement.
+// Migrate executes the embedded PostgreSQL schema migrations inside a
+// transaction serialized by pg_advisory_xact_lock.
 func (s *Store) Migrate(ctx context.Context) error {
-	if s.schema != "" {
-		quotedSchema := quoteIdent(s.schema)
-		if _, err := s.db.ExecContext(ctx, fmt.Sprintf("CREATE SCHEMA IF NOT EXISTS %s", quotedSchema)); err != nil {
-			return fmt.Errorf("postgres: create schema %s: %w", s.schema, err)
-		}
-	}
-
 	entries, err := fs.ReadDir(migrations.PostgresFS, "postgres")
 	if err != nil {
 		return fmt.Errorf("postgres: read embedded migrations: %w", err)
 	}
 
-	// Track applied migrations so non-idempotent-in-cost steps (such as dropping
-	// and rebuilding an index) run once instead of on every Migrate call.
-	ledger := s.tableName("schema_migrations")
-	if _, err := s.db.ExecContext(ctx, fmt.Sprintf(
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("postgres: begin migration tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock($1)", s.migrationLockKey()); err != nil {
+		return fmt.Errorf("postgres: acquire migration advisory lock: %w", err)
+	}
+
+	if s.schema != "" {
+		quotedSchema := quoteIdent(s.schema)
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf("CREATE SCHEMA IF NOT EXISTS %s", quotedSchema)); err != nil {
+			return fmt.Errorf("postgres: create schema %s: %w", s.schema, err)
+		}
+	}
+
+	ledger := s.tableName("outbox_schema_migrations")
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(
 		"CREATE TABLE IF NOT EXISTS %s (name VARCHAR(255) PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW())", ledger)); err != nil {
 		return fmt.Errorf("postgres: create migrations ledger: %w", err)
 	}
@@ -123,7 +133,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") {
 			continue
 		}
-		applied, err := s.migrationApplied(ctx, ledger, entry.Name())
+		applied, err := s.migrationApplied(ctx, tx, ledger, entry.Name())
 		if err != nil {
 			return err
 		}
@@ -136,20 +146,29 @@ func (s *Store) Migrate(ctx context.Context) error {
 		}
 		sqlText := s.rewriteSQL(string(raw))
 		for _, stmt := range splitSQLStatements(sqlText) {
-			if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
 				return fmt.Errorf("postgres: apply migration %s: %w", entry.Name(), err)
 			}
 		}
-		if _, err := s.db.ExecContext(ctx, fmt.Sprintf(
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(
 			"INSERT INTO %s (name) VALUES ($1) ON CONFLICT (name) DO NOTHING", ledger), entry.Name()); err != nil {
 			return fmt.Errorf("postgres: record migration %s: %w", entry.Name(), err)
 		}
 	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("postgres: commit migrations: %w", err)
+	}
 	return nil
 }
 
-func (s *Store) migrationApplied(ctx context.Context, ledger, name string) (bool, error) {
-	rows, err := s.db.QueryContext(ctx, fmt.Sprintf("SELECT 1 FROM %s WHERE name = $1", ledger), name)
+func (s *Store) migrationLockKey() int64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte("vesforge/outbox:" + s.schema + ":" + s.normalizedPrefix()))
+	return int64(h.Sum64())
+}
+
+func (s *Store) migrationApplied(ctx context.Context, exec core.DBTX, ledger, name string) (bool, error) {
+	rows, err := exec.QueryContext(ctx, fmt.Sprintf("SELECT 1 FROM %s WHERE name = $1", ledger), name)
 	if err != nil {
 		return false, fmt.Errorf("postgres: check migration %s: %w", name, err)
 	}
@@ -215,6 +234,7 @@ func (s *Store) rewriteSQL(sqlText string) string {
 		"idx_outbox_messages_poll", s.indexName("idx_outbox_messages_poll"),
 		"idx_outbox_messages_lease", s.indexName("idx_outbox_messages_lease"),
 		"idx_outbox_messages_published_at", s.indexName("idx_outbox_messages_published_at"),
+		"idx_outbox_messages_dead_created_at", s.indexName("idx_outbox_messages_dead_created_at"),
 		"idx_inbox_messages_expires_at", s.indexName("idx_inbox_messages_expires_at"),
 		"idx_idempotency_keys_expires_at", s.indexName("idx_idempotency_keys_expires_at"),
 	)

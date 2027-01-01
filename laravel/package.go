@@ -11,7 +11,11 @@ import (
 	"github.com/vesforge/outbox/core"
 )
 
-const migrationName = "2026_12_27_000001_create_vesforge_outbox_tables"
+const (
+	migrationInitName          = "2026_12_27_000001_create_vesforge_outbox_tables"
+	migrationNarrowPollIdxName = "2026_12_29_000002_narrow_vesforge_outbox_pg_poll_index"
+	migrationDeadLetterIdxName = "2026_12_30_000003_add_vesforge_outbox_dead_letter_index"
+)
 
 // Config configures the Laravel Go outbox package adapter.
 type Config struct {
@@ -40,6 +44,9 @@ type Config struct {
 
 	// LeaseDuration sets how long claimed records remain leased to a worker.
 	LeaseDuration time.Duration
+
+	// PublishTimeout bounds each Publisher.Publish call during outbox:relay.
+	PublishTimeout time.Duration
 
 	// BaseBackoff sets the initial exponential backoff delay after a failed publish.
 	BaseBackoff time.Duration
@@ -76,21 +83,40 @@ func New(cfg Config) *Package {
 // Register validates schema/prefix identifiers and wires embedded schema migrations
 // and outbox CLI commands into app.
 func (p *Package) Register(app *laravel.Registrar) error {
+	if p == nil {
+		return nil
+	}
 	if err := core.ValidateSQLIdentifier(p.cfg.Schema); err != nil {
 		return err
 	}
 	if err := core.ValidateTablePrefix(p.cfg.TablePrefix); err != nil {
 		return err
 	}
+	if app == nil {
+		return nil
+	}
 
 	cfg := p.cfg
-	app.Migrations(db.Migration{
-		Name:          migrationName,
-		NoTransaction: true,
-		Run: func(ctx context.Context) error {
-			return migrateFromContext(ctx, cfg)
+	runMigrate := func(ctx context.Context) error {
+		return migrateFromContext(ctx, cfg)
+	}
+	app.Migrations(
+		db.Migration{
+			Name:          migrationInitName,
+			NoTransaction: true,
+			Run:           runMigrate,
 		},
-	})
+		db.Migration{
+			Name:          migrationNarrowPollIdxName,
+			NoTransaction: true,
+			Run:           runMigrate,
+		},
+		db.Migration{
+			Name:          migrationDeadLetterIdxName,
+			NoTransaction: true,
+			Run:           runMigrate,
+		},
+	)
 	app.Commands(
 		&relayCommand{cfg: cfg},
 		&pruneCommand{cfg: cfg},
@@ -101,13 +127,19 @@ func (p *Package) Register(app *laravel.Registrar) error {
 // Publish persists msg into the outbox using the database connection or active
 // transaction carried by ctx (for example inside db.Transaction).
 func (p *Package) Publish(ctx context.Context, msg core.Message, opts ...core.OutboxOption) (string, error) {
-	stores, err := StoresFromContext(ctx, p.cfg)
+	var cfg Config
+	var idGen *core.IDGenerator
+	if p != nil {
+		cfg = p.cfg
+		idGen = p.idGen
+	}
+	stores, err := StoresFromContext(ctx, cfg)
 	if err != nil {
 		return "", err
 	}
 	allOpts := make([]core.OutboxOption, 0, len(opts)+1)
-	if p.idGen != nil {
-		allOpts = append(allOpts, core.WithOutboxIDGenerator(p.idGen))
+	if idGen != nil {
+		allOpts = append(allOpts, core.WithOutboxIDGenerator(idGen))
 	}
 	allOpts = append(allOpts, opts...)
 	ob, err := core.NewOutbox(stores.Outbox(), allOpts...)
@@ -120,7 +152,11 @@ func (p *Package) Publish(ctx context.Context, msg core.Message, opts ...core.Ou
 // ProcessInbox deduplicates execution of fn per (consumerGroup, messageID) using
 // the database connection or active transaction carried by ctx.
 func (p *Package) ProcessInbox(ctx context.Context, consumerGroup, messageID, topic string, fn func(context.Context) error, opts ...core.InboxOption) (bool, error) {
-	stores, err := StoresFromContext(ctx, p.cfg)
+	var cfg Config
+	if p != nil {
+		cfg = p.cfg
+	}
+	stores, err := StoresFromContext(ctx, cfg)
 	if err != nil {
 		return false, err
 	}
@@ -134,6 +170,9 @@ func (p *Package) ProcessInbox(ctx context.Context, consumerGroup, messageID, to
 // Middleware returns an Idempotency middleware pre-configured with the package's
 // database connection, schema, and table prefix.
 func (p *Package) Middleware() Idempotency {
+	if p == nil {
+		return Idempotency{}
+	}
 	return Idempotency{
 		Connection:  p.cfg.Connection,
 		Schema:      p.cfg.Schema,

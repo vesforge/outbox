@@ -40,7 +40,7 @@ func Options() laravel.Options {
 
 ### 1. Run Migrations & Relayer CLI
 
-`Register` automatically adds the embedded schema migration (`2026_12_27_000001_create_vesforge_outbox_tables`) and two CLI commands:
+`Register` automatically adds the embedded schema migrations and two CLI commands:
 
 ```bash
 go run . migrate

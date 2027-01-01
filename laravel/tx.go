@@ -1,7 +1,9 @@
 package outbox
 
 import (
+	"container/list"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"sync"
@@ -20,6 +22,9 @@ var (
 
 	// ErrDatabaseUnavailable is returned when ctx does not carry a usable database connection.
 	ErrDatabaseUnavailable = errors.New("outbox/laravel: database connection is unavailable")
+
+	// ErrSchemaUnsupported is returned when Config.Schema is set for a MySQL or MariaDB connection.
+	ErrSchemaUnsupported = errors.New("outbox/laravel: Config.Schema is only supported on postgres")
 )
 
 // Stores bundles dialect-matched outbox, inbox, and idempotency stores.
@@ -59,10 +64,15 @@ func safeResolveDB(ctx context.Context, connection string) (conn *db.DB, err err
 	return conn, nil
 }
 
-func isTransactionHandle(ctx context.Context, conn *db.DB) bool {
+func isTransactionHandle(ctx context.Context, conn *db.DB) (isTx bool) {
 	if conn == nil {
 		return false
 	}
+	defer func() {
+		if recover() != nil {
+			isTx = false
+		}
+	}()
 	if conn.InTransaction() {
 		return true
 	}
@@ -139,8 +149,8 @@ func StoresFromContext(ctx context.Context, cfg Config) (*Stores, error) {
 		}, nil
 
 	case db.MySQL, db.MariaDB:
-		if err := core.ValidateSQLIdentifier(cfg.Schema); err != nil {
-			return nil, err
+		if cfg.Schema != "" {
+			return nil, ErrSchemaUnsupported
 		}
 		opts := []mysql.Option{
 			mysql.WithTxExtractor(extractor),
@@ -163,32 +173,69 @@ func StoresFromContext(ctx context.Context, cfg Config) (*Stores, error) {
 	}
 }
 
+const maxIdempotencyStoreCacheEntries = 64
+
 type idempotencyCacheKey struct {
-	pool                       any
+	pool                       *sql.DB
 	connection, schema, prefix string
 }
 
-var idempotencyStoreCache sync.Map // idempotencyCacheKey -> core.IdempotencyStore
+type idempotencyCacheEntry struct {
+	key   idempotencyCacheKey
+	store core.IdempotencyStore
+}
+
+var idempotencyStoreCache = struct {
+	mu      sync.Mutex
+	entries map[idempotencyCacheKey]*list.Element
+	order   list.List
+}{}
 
 // cachedIdempotencyStore resolves the idempotency store for the request's
-// connection pool, building the dialect stores once per (pool, config) instead
-// of on every request. Stores keep no per-request state: transaction extraction
-// is resolved from the call context.
+// connection pool, reusing up to maxIdempotencyStoreCacheEntries LRU entries
+// so rotated pools and dynamic configs cannot grow memory unboundedly.
 func cachedIdempotencyStore(ctx context.Context, cfg Config) (core.IdempotencyStore, error) {
 	conn, err := safeResolveDB(ctx, cfg.Connection)
 	if err != nil {
 		return nil, err
 	}
 	key := idempotencyCacheKey{pool: conn.Pool(), connection: cfg.Connection, schema: cfg.Schema, prefix: cfg.TablePrefix}
-	if v, ok := idempotencyStoreCache.Load(key); ok {
-		return v.(core.IdempotencyStore), nil
+
+	idempotencyStoreCache.mu.Lock()
+	if el, ok := idempotencyStoreCache.entries[key]; ok {
+		idempotencyStoreCache.order.MoveToFront(el)
+		st := el.Value.(*idempotencyCacheEntry).store
+		idempotencyStoreCache.mu.Unlock()
+		return st, nil
 	}
+	idempotencyStoreCache.mu.Unlock()
+
 	stores, err := StoresFromContext(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
-	v, _ := idempotencyStoreCache.LoadOrStore(key, stores.Idempotency())
-	return v.(core.IdempotencyStore), nil
+	st := stores.Idempotency()
+
+	idempotencyStoreCache.mu.Lock()
+	defer idempotencyStoreCache.mu.Unlock()
+	if idempotencyStoreCache.entries == nil {
+		idempotencyStoreCache.entries = make(map[idempotencyCacheKey]*list.Element, maxIdempotencyStoreCacheEntries)
+	}
+	if el, ok := idempotencyStoreCache.entries[key]; ok {
+		idempotencyStoreCache.order.MoveToFront(el)
+		return el.Value.(*idempotencyCacheEntry).store, nil
+	}
+	el := idempotencyStoreCache.order.PushFront(&idempotencyCacheEntry{key: key, store: st})
+	idempotencyStoreCache.entries[key] = el
+	for len(idempotencyStoreCache.entries) > maxIdempotencyStoreCacheEntries {
+		oldest := idempotencyStoreCache.order.Back()
+		if oldest == nil {
+			break
+		}
+		idempotencyStoreCache.order.Remove(oldest)
+		delete(idempotencyStoreCache.entries, oldest.Value.(*idempotencyCacheEntry).key)
+	}
+	return st, nil
 }
 
 func migrateFromContext(ctx context.Context, cfg Config) error {
@@ -212,8 +259,8 @@ func migrateFromContext(ctx context.Context, cfg Config) error {
 		return st.Migrate(ctx)
 
 	case db.MySQL, db.MariaDB:
-		if err := core.ValidateSQLIdentifier(cfg.Schema); err != nil {
-			return err
+		if cfg.Schema != "" {
+			return ErrSchemaUnsupported
 		}
 		var opts []mysql.Option
 		if cfg.TablePrefix != "" {

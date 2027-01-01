@@ -358,10 +358,15 @@ func filterHeaders(src http.Header) http.Header {
 		return http.Header{}
 	}
 	excluded := make(map[string]struct{})
-	for _, connVal := range src.Values("Connection") {
-		for _, tok := range strings.Split(connVal, ",") {
-			if name := http.CanonicalHeaderKey(strings.TrimSpace(tok)); name != "" {
-				excluded[name] = struct{}{}
+	for k, vals := range src {
+		if http.CanonicalHeaderKey(k) != "Connection" {
+			continue
+		}
+		for _, connVal := range vals {
+			for _, tok := range strings.Split(connVal, ",") {
+				if name := http.CanonicalHeaderKey(strings.TrimSpace(tok)); name != "" {
+					excluded[name] = struct{}{}
+				}
 			}
 		}
 	}

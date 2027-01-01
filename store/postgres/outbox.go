@@ -80,8 +80,6 @@ func (o *OutboxStore) Insert(ctx context.Context, rec core.Record) error {
 	return nil
 }
 
-const excludeChunkSize = 500
-
 func isUniqueViolation(err error) bool {
 	if err == nil {
 		return false
@@ -206,20 +204,19 @@ func (o *OutboxStore) ClaimBatch(ctx context.Context, workerID string, limit int
 	if remaining := limit - len(records); remaining > 0 {
 		args := []any{nowUTC, remaining, workerID, leaseEnd}
 		excludeClause := ""
-		// Exclude rows already claimed above; long lists are split into several
-		// bounded NOT IN clauses.
-		if len(records) > 0 {
-			var clauses []string
-			for start := 0; start < len(records); start += excludeChunkSize {
-				end := min(start+excludeChunkSize, len(records))
-				placeholders := make([]string, 0, end-start)
-				for _, rec := range records[start:end] {
-					placeholders = append(placeholders, fmt.Sprintf("$%d", len(args)+1))
-					args = append(args, rec.ID)
-				}
-				clauses = append(clauses, "AND id NOT IN ("+strings.Join(placeholders, ", ")+")")
+		// Rows claimed above only satisfy locked_until <= $1 when leaseDuration <= 0.
+		// Bind excluded IDs as a single JSON array to avoid parameter limits and plan churn.
+		if !leaseEnd.After(nowUTC) && len(records) > 0 {
+			ids := make([]string, len(records))
+			for i, rec := range records {
+				ids[i] = rec.ID
 			}
-			excludeClause = strings.Join(clauses, " ")
+			idsJSON, err := json.Marshal(ids)
+			if err != nil {
+				return nil, fmt.Errorf("postgres: marshal excluded ids: %w", err)
+			}
+			args = append(args, string(idsJSON))
+			excludeClause = "AND id NOT IN (SELECT jsonb_array_elements_text($5::jsonb))"
 		}
 		leaseQuery := fmt.Sprintf(`
 			WITH next_batch AS (

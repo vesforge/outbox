@@ -29,6 +29,8 @@ const (
 	maxOutboxLastErrorSize = 60000
 )
 
+var errLeaseExpired = errors.New("outbox: record lease expired")
+
 // OutboxOption configures an Outbox producer.
 type OutboxOption func(*Outbox)
 
@@ -339,6 +341,11 @@ func (r *Relayer) PollOnce(ctx context.Context) (int, error) {
 		}
 
 		if pubErr := r.safePublish(ctx, rec); pubErr != nil {
+			if errors.Is(pubErr, errLeaseExpired) {
+				processed--
+				r.releaseUnattempted(ctx, records[i:], &errs)
+				break
+			}
 			// Leave the in-flight record leased for recovery; release unattempted records immediately.
 			if ctx.Err() != nil && (errors.Is(pubErr, context.Canceled) || errors.Is(pubErr, context.DeadlineExceeded)) {
 				errs = append(errs, pubErr)
@@ -422,7 +429,11 @@ func (r *Relayer) safePublish(ctx context.Context, rec Record) (err error) {
 	}()
 	timeout := r.publishTimeout
 	if rec.LockedUntil != nil {
-		if remaining := rec.LockedUntil.Sub(r.clock.Now()); remaining > 0 && (timeout <= 0 || remaining < timeout) {
+		remaining := rec.LockedUntil.Sub(r.clock.Now())
+		if remaining <= 0 {
+			return errLeaseExpired
+		}
+		if timeout <= 0 || remaining < timeout {
 			timeout = remaining
 		}
 	}
@@ -482,14 +493,15 @@ func (r *Relayer) Run(ctx context.Context) error {
 		}
 		processed, err := r.PollOnce(ctx)
 		if err != nil {
+			ctxErr := ctx.Err()
 			for _, e := range flattenErrors(err) {
-				if errors.Is(e, context.Canceled) || errors.Is(e, context.DeadlineExceeded) {
+				if ctxErr != nil && errors.Is(e, ctxErr) {
 					continue
 				}
 				r.reportError(e)
 			}
-			if ctx.Err() != nil {
-				return ctx.Err()
+			if ctxErr != nil {
+				return ctxErr
 			}
 		}
 		if err == nil && processed == r.batchSize && ctx.Err() == nil {

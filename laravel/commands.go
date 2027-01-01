@@ -54,6 +54,9 @@ func (cmd *relayCommand) Run(ctx context.Context, c *console.Console) error {
 	if cmd.cfg.LeaseDuration > 0 {
 		opts = append(opts, core.WithLeaseDuration(cmd.cfg.LeaseDuration))
 	}
+	if cmd.cfg.PublishTimeout > 0 {
+		opts = append(opts, core.WithPublishTimeout(cmd.cfg.PublishTimeout))
+	}
 	if cmd.cfg.BaseBackoff > 0 || cmd.cfg.MaxBackoff > 0 {
 		opts = append(opts, core.WithBackoff(cmd.cfg.BaseBackoff, cmd.cfg.MaxBackoff))
 	}

@@ -13,59 +13,122 @@ import (
 )
 
 func TestMigrateSkipsAppliedMigrations(t *testing.T) {
+	applied := map[string]bool{"0001_init.sql": true}
+	var ranQueries []string
 	state := &mockDBState{
-		queryFn: func(string, []driver.NamedValue, bool) (driver.Rows, error) {
-			return &mockRows{cols: []string{"?column?"}, data: [][]driver.Value{{int64(1)}}}, nil
+		queryFn: func(query string, args []driver.NamedValue, _ bool) (driver.Rows, error) {
+			if strings.Contains(query, "outbox_schema_migrations") && len(args) == 1 {
+				if name, ok := args[0].Value.(string); ok && applied[name] {
+					return &mockRows{cols: []string{"?column?"}, data: [][]driver.Value{{int64(1)}}}, nil
+				}
+			}
+			return &mockRows{cols: []string{"?column?"}}, nil
+		},
+		execFn: func(query string, args []driver.NamedValue, _ bool) (driver.Result, error) {
+			ranQueries = append(ranQueries, query)
+			if strings.Contains(query, "INSERT INTO") && strings.Contains(query, "outbox_schema_migrations") && len(args) == 1 {
+				if name, ok := args[0].Value.(string); ok {
+					applied[name] = true
+				}
+			}
+			return driver.RowsAffected(1), nil
 		},
 	}
 	store, err := New(newMockSQLDB(t, state))
 	if err != nil {
 		t.Fatal(err)
 	}
+	// First run applies only pending 0002 and 0003 (skipping already-applied 0001).
 	if err := store.Migrate(context.Background()); err != nil {
-		t.Fatalf("Migrate: %v", err)
+		t.Fatalf("Migrate 1: %v", err)
 	}
-	for _, q := range state.queries {
-		if strings.Contains(q.query, "DROP INDEX") || strings.Contains(q.query, "CREATE INDEX") {
-			t.Fatalf("applied migrations must not re-run: %s", q.query)
+	joined := strings.Join(ranQueries, "\n")
+	if strings.Contains(joined, "CREATE TABLE IF NOT EXISTS \"outbox_messages\"") {
+		t.Fatalf("already-applied 0001 must not re-run: %s", joined)
+	}
+	if !strings.Contains(joined, "DROP INDEX IF EXISTS") || !strings.Contains(joined, "idx_outbox_messages_dead_created_at") {
+		t.Fatalf("pending 0002 and 0003 must apply on partial upgrade: %s", joined)
+	}
+
+	// Second run skips all applied migrations.
+	ranQueries = nil
+	if err := store.Migrate(context.Background()); err != nil {
+		t.Fatalf("Migrate 2: %v", err)
+	}
+	for _, q := range ranQueries {
+		if strings.Contains(q, "DROP INDEX") || strings.Contains(q, "CREATE INDEX") {
+			t.Fatalf("applied migrations must not re-run: %s", q)
 		}
 	}
 }
 
-func TestClaimBatchChunksExcludeList(t *testing.T) {
+func TestClaimBatchExcludeListBehavior(t *testing.T) {
 	now := time.Date(2026, 12, 27, 5, 0, 0, 0, time.UTC)
 	cols := []string{
 		"id", "topic", "aggregate_key", "payload", "headers",
 		"status", "attempts", "max_attempts", "available_at",
 		"locked_until", "locked_by", "last_error", "created_at", "published_at",
 	}
-	const total = excludeChunkSize + 1
-	var calls int
-	var leaseQuery string
-	state := &mockDBState{
-		queryFn: func(query string, _ []driver.NamedValue, _ bool) (driver.Rows, error) {
-			calls++
-			if calls == 1 {
-				data := make([][]driver.Value, total)
-				for i := range data {
-					data[i] = []driver.Value{
-						fmt.Sprintf("m-%05d", i), "t", "", []byte(`{}`), []byte(`{}`),
-						"processing", int64(1), int64(5), now, now.Add(time.Minute), "w", "", now, nil,
-					}
-				}
-				return &mockRows{cols: cols, data: data}, nil
+	const total = 501
+
+	makeRows := func() *mockRows {
+		data := make([][]driver.Value, total)
+		for i := range data {
+			data[i] = []driver.Value{
+				fmt.Sprintf("m-%05d", i), "t", "", []byte(`{}`), []byte(`{}`),
+				"processing", int64(1), int64(5), now, now.Add(time.Minute), "w", "", now, nil,
 			}
-			leaseQuery = query
-			return &mockRows{cols: cols}, nil
-		},
+		}
+		return &mockRows{cols: cols, data: data}
 	}
-	store, _ := New(newMockSQLDB(t, state))
-	if _, err := store.Outbox().ClaimBatch(context.Background(), "w", total+10, time.Minute, now); err != nil {
-		t.Fatalf("ClaimBatch: %v", err)
-	}
-	if got := strings.Count(leaseQuery, "AND id NOT IN ("); got != 2 {
-		t.Fatalf("expected 2 chunked NOT IN clauses, got %d", got)
-	}
+
+	t.Run("positive lease omits NOT IN", func(t *testing.T) {
+		var calls int
+		var leaseQuery string
+		var leaseArgs int
+		state := &mockDBState{
+			queryFn: func(query string, args []driver.NamedValue, _ bool) (driver.Rows, error) {
+				calls++
+				if calls == 1 {
+					return makeRows(), nil
+				}
+				leaseQuery = query
+				leaseArgs = len(args)
+				return &mockRows{cols: cols}, nil
+			},
+		}
+		store, _ := New(newMockSQLDB(t, state))
+		if _, err := store.Outbox().ClaimBatch(context.Background(), "w", total+10, time.Minute, now); err != nil {
+			t.Fatalf("ClaimBatch: %v", err)
+		}
+		if strings.Contains(leaseQuery, "NOT IN") || leaseArgs != 4 {
+			t.Fatalf("expected no NOT IN and 4 args, got args=%d query=%s", leaseArgs, leaseQuery)
+		}
+	})
+
+	t.Run("zero lease binds single jsonb array parameter", func(t *testing.T) {
+		var calls int
+		var leaseQuery string
+		var leaseArgs []driver.NamedValue
+		state := &mockDBState{
+			queryFn: func(query string, args []driver.NamedValue, _ bool) (driver.Rows, error) {
+				calls++
+				if calls == 1 {
+					return makeRows(), nil
+				}
+				leaseQuery = query
+				leaseArgs = args
+				return &mockRows{cols: cols}, nil
+			},
+		}
+		store, _ := New(newMockSQLDB(t, state))
+		if _, err := store.Outbox().ClaimBatch(context.Background(), "w", total+10, 0, now); err != nil {
+			t.Fatalf("ClaimBatch zero lease: %v", err)
+		}
+		if !strings.Contains(leaseQuery, "jsonb_array_elements_text($5::jsonb)") || len(leaseArgs) != 5 {
+			t.Fatalf("expected single $5::jsonb exclusion param, got args=%d query=%s", len(leaseArgs), leaseQuery)
+		}
+	})
 }
 
 func TestRequeueDeadAndPruneDead(t *testing.T) {

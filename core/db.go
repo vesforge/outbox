@@ -40,7 +40,11 @@ func IsNilDBTX(tx DBTX) bool {
 
 // WithTx attaches an active database transaction to ctx.
 // Passing nil or a typed-nil DBTX clears any transaction previously attached to ctx.
+// A nil ctx defaults to context.Background().
 func WithTx(ctx context.Context, tx DBTX) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if IsNilDBTX(tx) {
 		return context.WithValue(ctx, txContextKey{}, nil)
 	}
