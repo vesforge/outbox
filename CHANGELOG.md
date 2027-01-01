@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2027-01-01
+
 ### Added
 - `core`, `store/postgres`, `store/mysql`: Optional `OutboxDeadLetterStore` with `RequeueDead` (reset attempts, back to pending) and `PruneDead` (delete dead records created before a cutoff).
 - `migrations/postgres`, `migrations/mysql`: Added `0002_narrow_poll_index.sql` (narrows Postgres `idx_outbox_messages_poll` to `status = 'pending'`) and dead-letter indexes (`migrations/postgres/0003_dead_letter_index.sql`, `migrations/mysql/0002_dead_letter_index.sql`); Postgres `Migrate` now runs transactionally under `pg_advisory_xact_lock` with an `outbox_schema_migrations` ledger, and MySQL `Migrate` serializes via connection-pinned `GET_LOCK`/`RELEASE_LOCK` with comment-safe duplicate-index (Error 1061) tolerance.
