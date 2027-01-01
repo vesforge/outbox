@@ -3,7 +3,7 @@ module github.com/vesforge/outbox/laravel
 go 1.27
 
 require (
-	github.com/vesforge/outbox v0.0.0
+	github.com/vesforge/outbox v0.1.0
 	go.laravel.com v0.7.0
 )
 
@@ -39,5 +39,3 @@ require (
 	google.golang.org/grpc v1.83.2 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 )
-
-replace github.com/vesforge/outbox => ../

@@ -4,7 +4,7 @@ go 1.23.0
 
 require (
 	github.com/nats-io/nats.go v1.48.0
-	github.com/vesforge/outbox v0.0.0
+	github.com/vesforge/outbox v0.1.0
 )
 
 require (
@@ -14,5 +14,3 @@ require (
 	golang.org/x/crypto v0.41.0 // indirect
 	golang.org/x/sys v0.35.0 // indirect
 )
-
-replace github.com/vesforge/outbox => ../../
